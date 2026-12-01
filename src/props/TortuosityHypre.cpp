@@ -80,16 +80,14 @@ namespace OpenImpala {
 
 
 // --- Constructor ---
-OpenImpala::TortuosityHypre::TortuosityHypre(const amrex::Geometry& geom, const amrex::BoxArray& ba,
-                                             const amrex::DistributionMapping& dm,
-                                             const amrex::iMultiFab& mf_phase_input,
-                                             const amrex::Real vf, // Original total VF
-                                             const int phase, const OpenImpala::Direction dir,
-                                             const SolverType st, const std::string& resultspath,
-                                             const amrex::Real vlo, const amrex::Real vhi,
-                                             int verbose, bool write_plotfile,
-                                             const PrecondType precond_type,
-                                             const std::map<int, amrex::Real>& phase_coeffs)
+OpenImpala::TortuosityHypre::TortuosityHypre(
+    const amrex::Geometry& geom, const amrex::BoxArray& ba, const amrex::DistributionMapping& dm,
+    const amrex::iMultiFab& mf_phase_input,
+    const amrex::Real vf, // Original total VF
+    const int phase, const OpenImpala::Direction dir, const SolverType st,
+    const std::string& resultspath, const amrex::Real vlo, const amrex::Real vhi, int verbose,
+    bool write_plotfile, const PrecondType precond_type,
+    const std::map<int, amrex::Real>& phase_coeffs, std::optional<BCType> bc_inlet_outlet)
     : HypreStructSolver(geom, ba, dm, st, 1e-9, 200, verbose),
       m_mf_phase(ba, dm, mf_phase_input.nComp(), mf_phase_input.nGrow()), m_phase(phase), m_vf(vf),
       m_dir(dir), m_vlo(vlo), m_vhi(vhi), m_resultspath(resultspath),
@@ -129,7 +127,9 @@ OpenImpala::TortuosityHypre::TortuosityHypre(const amrex::Geometry& geom, const 
         amrex::ParmParse pp_bc("bc");
         std::string bc_inlet_outlet_str;
         std::string bc_sides_str;
-        if (pp_bc.query("inlet_outlet", bc_inlet_outlet_str)) {
+        if (bc_inlet_outlet.has_value()) {
+            m_bc_inlet_outlet_type = *bc_inlet_outlet;
+        } else if (pp_bc.query("inlet_outlet", bc_inlet_outlet_str)) {
             m_bc_inlet_outlet_type = parseBCType(bc_inlet_outlet_str);
         }
         if (pp_bc.query("sides", bc_sides_str)) {
@@ -147,6 +147,10 @@ OpenImpala::TortuosityHypre::TortuosityHypre(const amrex::Geometry& geom, const 
                 switch (t) {
                 case BCType::DirichletExternal:
                     return "DirichletExternal";
+                case BCType::DirichletHalfCellFace:
+                    return "DirichletHalfCellFace";
+                case BCType::DirichletCellCenter:
+                    return "DirichletCellCenter";
                 case BCType::DirichletPhaseBoundary:
                     return "DirichletPhaseBoundary";
                 case BCType::Neumann:
@@ -1307,7 +1311,8 @@ void OpenImpala::TortuosityHypre::global_fluxes() {
     amrex::ReduceData<amrex::Real, amrex::Real, amrex::Real, amrex::Real> flux_reduce_data(
         flux_reduce_op);
 
-    const bool exterior = m_bc_inlet_outlet_type == BCType::DirichletExternal;
+    const bool exterior = (m_bc_inlet_outlet_type == BCType::DirichletExternal ||
+                           m_bc_inlet_outlet_type == BCType::DirichletHalfCellFace);
     const amrex::Real vlo = m_vlo, vhi = m_vhi;
     amrex::Box lobox_domain = domain;
     lobox_domain.setBig(idir, domain.smallEnd(idir));

@@ -74,6 +74,16 @@ public:
     int getSolverIterations() const {
         return m_num_iterations;
     }
+    void setSolverTolerance(amrex::Real eps) {
+        if (eps > 0.0) {
+            m_eps = eps;
+        }
+    }
+    void setMaxIterations(int maxiter) {
+        if (maxiter > 0) {
+            m_maxiter = maxiter;
+        }
+    }
 
     // --- Static utilities ---
 

@@ -12,6 +12,7 @@
 // With appropriate D values, both cases can yield tau = 1.0 for validation.
 
 #include "TortuosityHypre.H"
+#include "TortuosityMLMG.H"
 #include "Tortuosity.H"
 #include "PhysicsConfig.H"
 #include "SolverConfig.H"
@@ -56,6 +57,7 @@ int main(int argc, char* argv[]) {
         int box_size = 16;
         int verbose = 1;
         int num_phases_fill = 1;
+        int check_mlmg = 0;
         std::string solver_str = "FlexGMRES";
         std::string direction_str = "X";
         std::string layer_axis_str; // default: same as flow direction
@@ -69,6 +71,7 @@ int main(int argc, char* argv[]) {
             pp.query("box_size", box_size);
             pp.query("verbose", verbose);
             pp.query("num_phases_fill", num_phases_fill);
+            pp.query("check_mlmg", check_mlmg);
             pp.query("solver", solver_str);
             pp.query("direction", direction_str);
             pp.query("layer_axis", layer_axis_str);
@@ -108,8 +111,8 @@ int main(int argc, char* argv[]) {
         if (box_size <= 0) {
             amrex::Abort("Error: 'box_size' must be positive.");
         }
-        if (num_phases_fill < 1 || num_phases_fill > 2) {
-            amrex::Abort("Error: 'num_phases_fill' must be 1 or 2.");
+        if (num_phases_fill < 1 || num_phases_fill > 3) {
+            amrex::Abort("Error: 'num_phases_fill' must be 1, 2, or 3.");
         }
 
         // --- Create synthetic domain ---
@@ -135,7 +138,7 @@ int main(int argc, char* argv[]) {
             if (verbose >= 1 && amrex::ParallelDescriptor::IOProcessor()) {
                 amrex::Print() << " Phase field: uniform (all cells = phase 0)\n";
             }
-        } else {
+        } else if (num_phases_fill == 2) {
             // Alternating layers along the specified layer axis.
             // When layer_axis == flow direction: series resistance (layers perpendicular to flow)
             // When layer_axis != flow direction: parallel resistance (layers parallel to flow)
@@ -152,6 +155,25 @@ int main(int argc, char* argv[]) {
             }
             if (verbose >= 1 && amrex::ParallelDescriptor::IOProcessor()) {
                 amrex::Print() << " Phase field: alternating layers along " << layer_axis_str
+                               << " (phases 0 and 1)\n";
+            }
+        } else {
+            // Two equal-thickness half-domain slabs along layer_axis: [0, N/2-1] -> 0, [N/2, N-1]
+            // -> 1
+            const int half_n = domain_size / 2;
+#ifdef AMREX_USE_OMP
+#pragma omp parallel if (amrex::Gpu::notInLaunchRegion())
+#endif
+            for (amrex::MFIter mfi(mf_phase, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+                const amrex::Box& bx = mfi.growntilebox();
+                amrex::Array4<int> const phase_arr = mf_phase.array(mfi);
+                amrex::LoopOnCpu(bx, [&](int i, int j, int k) {
+                    int coord = (layer_dir_idx == 0) ? i : (layer_dir_idx == 1) ? j : k;
+                    phase_arr(i, j, k, 0) = (coord < half_n) ? 0 : 1;
+                });
+            }
+            if (verbose >= 1 && amrex::ParallelDescriptor::IOProcessor()) {
+                amrex::Print() << " Phase field: two equal slabs along " << layer_axis_str
                                << " (phases 0 and 1)\n";
             }
         }
@@ -276,6 +298,28 @@ int main(int argc, char* argv[]) {
             } else if (verbose >= 1 && amrex::ParallelDescriptor::IOProcessor()) {
                 amrex::Print() << " Tortuosity value check:   PASS (tau=" << actual_tau
                                << ", expected=" << expected_tau << ", diff=" << diff << ")\n";
+            }
+        }
+
+        // --- Optional TortuosityMLMG machine-precision cross-check ---
+        if (test_passed && check_mlmg != 0) {
+            OpenImpala::TortuosityMLMG tort_mlmg(geom, ba, dm, mf_phase, vf, 0, direction,
+                                                 resultsdir, 0.0, 1.0, verbose, false, 1.0e-13,
+                                                 300);
+            amrex::Real tau_mlmg = tort_mlmg.value();
+            amrex::Real diff_mlmg = std::abs(tau_mlmg - expected_tau);
+            amrex::Real diff_cross = std::abs(tau_mlmg - actual_tau);
+            if (!tort_mlmg.getSolverConverged() || std::isnan(tau_mlmg) ||
+                diff_mlmg > tau_tolerance || diff_cross > tau_tolerance) {
+                test_passed = false;
+                fail_reason =
+                    "TortuosityMLMG cross-check failed: tau_mlmg=" + std::to_string(tau_mlmg) +
+                    ", tau_hypre=" + std::to_string(actual_tau) +
+                    ", expected=" + std::to_string(expected_tau);
+            } else if (verbose >= 1 && amrex::ParallelDescriptor::IOProcessor()) {
+                amrex::Print() << " MLMG cross-check:         PASS (tau_mlmg=" << tau_mlmg
+                               << ", |mlmg-expected|=" << std::scientific << diff_mlmg
+                               << std::defaultfloat << ")\n";
             }
         }
 

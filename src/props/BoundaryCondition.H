@@ -42,7 +42,9 @@ constexpr amrex::Real SMALL_REAL = 1.0e-15;
 
 /** @brief Boundary condition types for transport solvers. */
 enum class BCType {
-    DirichletExternal,      /**< Dirichlet at domain faces (standard, v1.0.0 default) */
+    DirichletExternal,      /**< Half-cell outer-face Dirichlet (standard default since v5.0) */
+    DirichletHalfCellFace,  /**< Explicit alias for outer-face half-cell Dirichlet (2*D_i/dx^2) */
+    DirichletCellCenter,    /**< Legacy v1.0 cell-centre Dirichlet pin (O(1/N) boundary bias) */
     DirichletPhaseBoundary, /**< Dirichlet at active cells adjacent to inactive cells near boundary
                              */
     Neumann,                /**< Zero-flux Neumann (implicit — no stencil modification needed) */
@@ -50,7 +52,7 @@ enum class BCType {
 };
 
 /** @brief Convert a case-insensitive string to BCType.
- *  @param bc_str  BC name (e.g. "DirichletExternal", "neumann", "periodic").
+ *  @param bc_str  BC name (e.g. "DirichletHalfCellFace", "DirichletExternal", "neumann").
  *  @return Corresponding BCType enum value.
  *  @note Calls amrex::Abort if bc_str is unrecognised.
  */
@@ -59,6 +61,12 @@ inline BCType parseBCType(const std::string& bc_str) {
     std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return std::tolower(c); });
     if (s == "dirichletexternal" || s == "dirichlet_external" || s == "dirichlet")
         return BCType::DirichletExternal;
+    if (s == "dirichlethalfcellface" || s == "dirichlet_half_cell_face" ||
+        s == "dirichlet_half_cell" || s == "halfcell" || s == "half_cell")
+        return BCType::DirichletHalfCellFace;
+    if (s == "dirichletcellcenter" || s == "dirichlet_cell_center" || s == "dirichletcellcentre" ||
+        s == "dirichlet_cell_centre" || s == "cellcenter" || s == "cell_center")
+        return BCType::DirichletCellCenter;
     if (s == "dirichletphaseboundary" || s == "dirichlet_phase_boundary" || s == "phaseboundary")
         return BCType::DirichletPhaseBoundary;
     if (s == "neumann" || s == "zeroflux" || s == "zero_flux")
@@ -66,7 +74,8 @@ inline BCType parseBCType(const std::string& bc_str) {
     if (s == "periodic")
         return BCType::Periodic;
     amrex::Abort("Invalid boundary condition string: '" + bc_str +
-                 "'. Valid options: DirichletExternal, DirichletPhaseBoundary, Neumann, Periodic.");
+                 "'. Valid options: DirichletExternal, DirichletHalfCellFace, DirichletCellCenter, "
+                 "DirichletPhaseBoundary, Neumann, Periodic.");
     return BCType::DirichletExternal;
 }
 
@@ -327,6 +336,60 @@ public:
 };
 
 // ---------------------------------------------------------------------------
+// DirichletCellCenterBC — Legacy v1.0 cell-centre Dirichlet pin
+// ---------------------------------------------------------------------------
+
+/** @brief Pins cell-centre potentials on the inlet/outlet boundary planes (legacy v1.0 behaviour).
+ *
+ *  Active cells on `pos == domlo[dir]` or `pos == domhi[dir]` have their matrix row
+ *  replaced with the identity row (`A_ii = 1`, off-diagonals `0`, `rhs = bc_val`),
+ *  producing `(N - 1)` resistor intervals across an `N`-cell domain.
+ */
+class DirichletCellCenterBC : public BoundaryCondition {
+public:
+    void applyBC(amrex::Real* a, amrex::Real* rhs, amrex::Real* xinit, int /*nval*/,
+                 const int* active_mask, const int* mask_lo, const int* mask_hi,
+                 const amrex::Real* /*diff_coeff*/, const int* /*dc_lo*/, const int* /*dc_hi*/,
+                 const int* bxlo, const int* bxhi, const int* domlo, const int* domhi,
+                 const amrex::Real* /*dxinv*/, amrex::Real vlo, amrex::Real vhi,
+                 int dir) const override {
+        using namespace bc_detail;
+
+        const int mask_nx = mask_hi[0] - mask_lo[0] + 1;
+        const int mask_ny = mask_hi[1] - mask_lo[1] + 1;
+        auto mask = [&](int i, int j, int k) -> int {
+            return active_mask[(i - mask_lo[0]) + (j - mask_lo[1]) * mask_nx +
+                               (k - mask_lo[2]) * mask_nx * mask_ny];
+        };
+
+        int m_idx = 0;
+        for (int k = bxlo[2]; k <= bxhi[2]; ++k) {
+            for (int j = bxlo[1]; j <= bxhi[1]; ++j) {
+                for (int i = bxlo[0]; i <= bxhi[0]; ++i) {
+                    if (mask(i, j, k) == CELL_INACTIVE) {
+                        ++m_idx;
+                        continue;
+                    }
+                    const int coords[3] = {i, j, k};
+                    const int pos = coords[dir];
+                    if (pos == domlo[dir] || pos == domhi[dir]) {
+                        const int stn_start = NSTENCIL * m_idx;
+                        const amrex::Real bc_val = (pos == domlo[dir]) ? vlo : vhi;
+                        for (int s = 0; s < NSTENCIL; ++s) {
+                            a[stn_start + s] = 0.0;
+                        }
+                        a[stn_start + STN_C] = 1.0;
+                        rhs[m_idx] = bc_val;
+                        xinit[m_idx] = bc_val;
+                    }
+                    ++m_idx;
+                }
+            }
+        }
+    }
+};
+
+// ---------------------------------------------------------------------------
 // Factory function
 // ---------------------------------------------------------------------------
 
@@ -337,7 +400,10 @@ public:
 inline std::unique_ptr<BoundaryCondition> createBC(BCType type) {
     switch (type) {
     case BCType::DirichletExternal:
+    case BCType::DirichletHalfCellFace:
         return std::make_unique<DirichletExternalBC>();
+    case BCType::DirichletCellCenter:
+        return std::make_unique<DirichletCellCenterBC>();
     case BCType::DirichletPhaseBoundary:
         return std::make_unique<DirichletPhaseBoundaryBC>();
     case BCType::Neumann:

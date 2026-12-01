@@ -547,6 +547,45 @@ def _parse_mlmg_precision(p):
     }[norm]
 
 
+def _normalize_bc_inlet_outlet(bc: object) -> str:
+    """Normalize inlet/outlet BC name to canonical C++ BCType string."""
+    raw = str(bc).split(".")[-1].strip().lower()
+    alias_map = {
+        "dirichletexternal": "DirichletExternal",
+        "dirichlet_external": "DirichletExternal",
+        "dirichlet": "DirichletExternal",
+        "dirichlethalfcellface": "DirichletHalfCellFace",
+        "dirichlet_half_cell_face": "DirichletHalfCellFace",
+        "dirichlet_half_cell": "DirichletHalfCellFace",
+        "halfcell": "DirichletHalfCellFace",
+        "half_cell": "DirichletHalfCellFace",
+        "dirichletcellcenter": "DirichletCellCenter",
+        "dirichlet_cell_center": "DirichletCellCenter",
+        "dirichletcellcentre": "DirichletCellCenter",
+        "dirichlet_cell_centre": "DirichletCellCenter",
+        "cellcenter": "DirichletCellCenter",
+        "cell_center": "DirichletCellCenter",
+        "dirichletphaseboundary": "DirichletPhaseBoundary",
+        "dirichlet_phase_boundary": "DirichletPhaseBoundary",
+        "phaseboundary": "DirichletPhaseBoundary",
+    }
+    if raw in alias_map:
+        return alias_map[raw]
+    raise ValueError(
+        f"Unknown bc_inlet_outlet '{bc}'. Valid options: "
+        "['DirichletExternal', 'DirichletHalfCellFace', 'DirichletCellCenter', 'DirichletPhaseBoundary']"
+    )
+
+
+def _parse_bc_inlet_outlet(bc: object):
+    """Convert bc_inlet_outlet string or enum to ``_core.BCType``."""
+    _core = _get_core()
+    if isinstance(bc, _core.BCType):
+        return bc
+    norm = _normalize_bc_inlet_outlet(bc)
+    return getattr(_core.BCType, norm)
+
+
 def _auto_grid_size(shape: tuple[int, ...]) -> int:
     """Pick a good AMReX max_grid_size based on domain dimensions and MPI ranks."""
     n_max = max(shape)
@@ -885,6 +924,7 @@ def tortuosity(
     *,
     voxel_size: Optional[VoxelSizeArg] = None,
     phase_diffusivities: Optional[Mapping[int, float]] = None,
+    bc_inlet_outlet: Union[str, "BCType"] = "DirichletExternal",
     return_field: bool = False,
     return_flux: bool = False,
     write_plotfile: bool = False,
@@ -897,6 +937,8 @@ def tortuosity(
     mlmg_maxiter: Optional[int] = None,
     mlmg_max_coarsening_level: Optional[int] = None,
     mlmg_precision: Union[str, "MLMGPrecision"] = "float64",
+    hypre_eps: Optional[float] = None,
+    hypre_maxiter: Optional[int] = None,
 ) -> TortuosityResult:
     """Compute steady-state tortuosity and effective diffusivity along *direction*."""
     phase_map = _normalize_phase_diffusivities(phase_diffusivities)
@@ -906,6 +948,7 @@ def tortuosity(
             "(pass e.g. phase=0 or phase=1, or specify phase_diffusivities={...})"
         )
     _normalize_mlmg_precision(mlmg_precision)
+    bc_norm = _normalize_bc_inlet_outlet(bc_inlet_outlet)
     if plotfile_nfiles is not None and int(plotfile_nfiles) <= 0:
         raise ValueError(f"plotfile_nfiles must be > 0, got {plotfile_nfiles}")
     eff_phase = int(phase) if phase is not None else int(next(iter(phase_map)))
@@ -915,17 +958,26 @@ def tortuosity(
         from . import _solver
         from ._io import write_amrex_plotfile
 
+        if bc_norm == "DirichletPhaseBoundary":
+            raise ValueError(
+                "DirichletPhaseBoundary requires the compiled C++/HYPRE backend."
+            )
         arr, vz = _resolve_pure_input(data, voxel_size=voxel_size)
         d = _parse_direction_int(direction)
         need_field = bool(return_field or write_plotfile)
+        tol_py = float(hypre_eps if hypre_eps is not None else (mlmg_eps if mlmg_eps is not None else 1e-9))
+        maxiter_py = int(hypre_maxiter if hypre_maxiter is not None else (mlmg_maxiter if mlmg_maxiter is not None else 2000))
         result = _solver.solve_tortuosity(
             arr,
             phase=eff_phase,
             direction=2 - d,
+            tol=tol_py,
+            maxiter=maxiter_py,
             voxel_size=vz,
             phase_diffusivities=phase_map if phase_map else None,
             return_field=need_field,
             return_flux=bool(return_flux),
+            bc_inlet_outlet=bc_norm,
         )
         if not result["solver_converged"]:
             raise ConvergenceError(
@@ -978,7 +1030,19 @@ def tortuosity(
         _core.set_plotfile_nfiles(int(plotfile_nfiles))
     d = _parse_direction(direction)
     d_int = _parse_direction_int(direction)
-    st = _parse_solver(solver)
+    solver_is_auto = isinstance(solver, str) and solver.strip().lower() == "auto"
+    if bc_norm in ("DirichletCellCenter", "DirichletPhaseBoundary"):
+        if solver_is_auto:
+            st = _core.SolverType.PCG
+        else:
+            st = _parse_solver(solver)
+            if st == "mlmg":
+                raise ValueError(
+                    f"TortuosityMLMG implements half-cell outer-face Dirichlet BCs only; "
+                    f"use solver='pcg' or 'flexgmres' for bc_inlet_outlet='{bc_norm}'."
+                )
+    else:
+        st = _parse_solver(solver)
     img = _numpy_to_voxelimage(data, max_grid_size, voxel_size=voxel_size)
 
     if phase_map:
@@ -1029,6 +1093,7 @@ def tortuosity(
         plt_subdir = f"tortuosity_mlmg_{d_int}"
     else:
         pc = _parse_preconditioner(preconditioner)
+        bc_enum = _parse_bc_inlet_outlet(bc_inlet_outlet)
         solver_obj = _core.TortuosityHypre(
             img,
             vf_val,
@@ -1042,6 +1107,9 @@ def tortuosity(
             bool(write_plotfile),
             pc,
             phase_map,
+            bc_enum,
+            float(hypre_eps) if hypre_eps is not None else None,
+            int(hypre_maxiter) if hypre_maxiter is not None else None,
         )
         plt_subdir = f"tortuosity_solution_{d_int}"
 

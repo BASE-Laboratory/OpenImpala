@@ -77,7 +77,11 @@ void init_enums(py::module_& m) {
     // --- BCType (boundary condition strategy for transport solvers) ---
     py::enum_<OpenImpala::BCType>(m, "BCType", "Boundary condition type for transport solvers.")
         .value("DirichletExternal", OpenImpala::BCType::DirichletExternal,
-               "Dirichlet at domain faces (standard default)")
+               "Half-cell outer-face Dirichlet at domain faces (standard default)")
+        .value("DirichletHalfCellFace", OpenImpala::BCType::DirichletHalfCellFace,
+               "Explicit outer-face half-cell Dirichlet (2*D_i/dx^2)")
+        .value("DirichletCellCenter", OpenImpala::BCType::DirichletCellCenter,
+               "Legacy v1.0 cell-centre Dirichlet pin (O(1/N) boundary bias)")
         .value("DirichletPhaseBoundary", OpenImpala::BCType::DirichletPhaseBoundary,
                "Dirichlet at active cells adjacent to inactive cells near boundary")
         .value("Neumann", OpenImpala::BCType::Neumann, "Zero-flux Neumann (implicit)")
