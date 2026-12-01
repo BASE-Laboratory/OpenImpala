@@ -605,6 +605,87 @@ if(NOT GPU_BACKEND STREQUAL "CUDA")
 endif()
 
 # ==============================================================================
+# DirichletHalfCellFace & DirichletCellCenter Exact Stencil Parity Tests
+# ==============================================================================
+add_test(
+    NAME tHalfCellBC_uniform16
+    COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 1
+            ${MPIEXEC_PREFLAGS}
+            $<TARGET_FILE:tMultiPhaseTransport>
+            domain_size=16 box_size=8 verbose=0 num_phases_fill=1
+            direction=Z solver=PCG check_mlmg=1
+            bc.inlet_outlet=DirichletHalfCellFace
+            hypre.eps=1e-13 hypre.maxiter=500 tortuosity.remspot_passes=0
+            expected_tau=1.0 tau_tolerance=1e-12
+            resultsdir=./tHalfCellBC_uniform16_results
+            amrex.verbose=0
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+)
+set_tests_properties(tHalfCellBC_uniform16 PROPERTIES
+    ENVIRONMENT "OMPI_ALLOW_RUN_AS_ROOT=1;OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1"
+    TIMEOUT 300
+)
+
+add_test(
+    NAME tHalfCellBC_reuss_slabs32
+    COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 1
+            ${MPIEXEC_PREFLAGS}
+            $<TARGET_FILE:tMultiPhaseTransport>
+            domain_size=32 box_size=16 verbose=0 num_phases_fill=3
+            direction=Z layer_axis=Z solver=PCG check_mlmg=1
+            bc.inlet_outlet=DirichletHalfCellFace
+            "tortuosity.active_phases=0 1" "tortuosity.phase_diffusivities=1.0 0.5"
+            hypre.eps=1e-13 hypre.maxiter=500 tortuosity.remspot_passes=0
+            expected_tau=1.5 tau_tolerance=1e-11
+            resultsdir=./tHalfCellBC_reuss_slabs32_results
+            amrex.verbose=0
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+)
+set_tests_properties(tHalfCellBC_reuss_slabs32 PROPERTIES
+    ENVIRONMENT "OMPI_ALLOW_RUN_AS_ROOT=1;OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1"
+    TIMEOUT 300
+)
+
+add_test(
+    NAME tHalfCellBC_voigt32
+    COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 1
+            ${MPIEXEC_PREFLAGS}
+            $<TARGET_FILE:tMultiPhaseTransport>
+            domain_size=32 box_size=16 verbose=0 num_phases_fill=3
+            direction=Z layer_axis=X solver=PCG check_mlmg=1
+            bc.inlet_outlet=DirichletHalfCellFace
+            "tortuosity.active_phases=0 1" "tortuosity.phase_diffusivities=1.0 0.5"
+            hypre.eps=1e-13 hypre.maxiter=500 tortuosity.remspot_passes=0
+            expected_tau=1.3333333333333333 tau_tolerance=1e-11
+            resultsdir=./tHalfCellBC_voigt32_results
+            amrex.verbose=0
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+)
+set_tests_properties(tHalfCellBC_voigt32 PROPERTIES
+    ENVIRONMENT "OMPI_ALLOW_RUN_AS_ROOT=1;OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1"
+    TIMEOUT 300
+)
+
+add_test(
+    NAME tCellCenterBC_uniform16
+    COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 1
+            ${MPIEXEC_PREFLAGS}
+            $<TARGET_FILE:tMultiPhaseTransport>
+            domain_size=16 box_size=8 verbose=0 num_phases_fill=1
+            direction=Z solver=PCG check_mlmg=0
+            bc.inlet_outlet=DirichletCellCenter
+            hypre.eps=1e-13 hypre.maxiter=500 tortuosity.remspot_passes=0
+            expected_tau=0.9375 tau_tolerance=1e-11
+            resultsdir=./tCellCenterBC_uniform16_results
+            amrex.verbose=0
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+)
+set_tests_properties(tCellCenterBC_uniform16 PROPERTIES
+    ENVIRONMENT "OMPI_ALLOW_RUN_AS_ROOT=1;OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1"
+    TIMEOUT 300
+)
+
+# ==============================================================================
 # Unit Tests (Catch2 — fast, no MPI/AMReX required)
 # ==============================================================================
 add_subdirectory(unit)

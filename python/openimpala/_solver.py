@@ -145,6 +145,7 @@ def _build_laplacian(
     dx: tuple[float, float, float],
     vlo: float = 0.0,
     vhi: float = 1.0,
+    bc_inlet_outlet: str = "DirichletExternal",
 ):
     """Assemble the sparse linear system Ax = b for steady-state flow-through diffusion.
 
@@ -155,6 +156,7 @@ def _build_laplacian(
     direction   : NumPy axis index (0=z, 1=y, 2=x)
     dx          : grid spacing (dz, dy, dx) matching array axis order
     vlo, vhi    : Dirichlet BC values at inlet/outlet
+    bc_inlet_outlet : 'DirichletExternal' | 'DirichletHalfCellFace' | 'DirichletCellCenter'
     """
     shape = active_mask.shape  # (Nz, Ny, Nx)
     N = int(np.prod(shape))
@@ -188,20 +190,36 @@ def _build_laplacian(
     is_inlet[is_active] = i3d[direction][is_active] == 0
     is_outlet[is_active] = i3d[direction][is_active] == shape[direction] - 1
 
+    cell_center_bc = bc_inlet_outlet == "DirichletCellCenter"
+    is_pinned_bnd = (is_inlet | is_outlet) if cell_center_bc else np.zeros(N, dtype=bool)
+    pinned_val = np.zeros(N, dtype=np.float64)
+    if cell_center_bc:
+        pinned_val[is_inlet] = vlo
+        pinned_val[is_outlet] = vhi
+
     # Inactive cells: scale-matched diagonal pin, rhs = 0
     inactive_idx = indices[~is_active]
     rows.append(inactive_idx)
     cols.append(inactive_idx)
     vals.append(np.full(len(inactive_idx), pin_diag, dtype=np.float64))
 
-    active_idx = indices[is_active]
+    if cell_center_bc and np.any(is_pinned_bnd):
+        bnd_idx = indices[is_pinned_bnd]
+        rows.append(bnd_idx)
+        cols.append(bnd_idx)
+        vals.append(np.full(len(bnd_idx), pin_diag, dtype=np.float64))
+        rhs[bnd_idx] = pin_diag * pinned_val[bnd_idx]
+
+    free_active_mask = is_active & (~is_pinned_bnd)
+    active_idx = indices[free_active_mask]
     if len(active_idx) > 0:
         D_center = diff_flat[active_idx]
         diag = np.zeros_like(D_center, dtype=np.float64)
-        for boundary, value in ((is_inlet, vlo), (is_outlet, vhi)):
-            weight = 2.0 * diff_flat[boundary] * dxinv2[direction]
-            diag[boundary[active_idx]] += weight
-            rhs[boundary] += weight * value
+        if not cell_center_bc:
+            for boundary, value in ((is_inlet, vlo), (is_outlet, vhi)):
+                weight = 2.0 * diff_flat[boundary] * dxinv2[direction]
+                diag[boundary[active_idx]] += weight
+                rhs[boundary] += weight * value
 
         for axis, delta, stride in neighbors:
             nbr_idx = active_idx + stride
@@ -223,10 +241,23 @@ def _build_laplacian(
             D_face = np.where(denom > 0.0, 2.0 * D_c * D_n / denom, 0.0)
             coeff = -D_face * dxinv2[axis]
 
-            rows.append(coupled_idx)
-            cols.append(coupled_nbr)
-            vals.append(coeff)
             diag[coupled] -= coeff
+            if cell_center_bc:
+                nbr_is_pinned = is_pinned_bnd[coupled_nbr]
+                if np.any(nbr_is_pinned):
+                    np.add.at(
+                        rhs,
+                        coupled_idx[nbr_is_pinned],
+                        -coeff[nbr_is_pinned] * pinned_val[coupled_nbr[nbr_is_pinned]],
+                    )
+                free_pair = ~nbr_is_pinned
+                rows.append(coupled_idx[free_pair])
+                cols.append(coupled_nbr[free_pair])
+                vals.append(coeff[free_pair])
+            else:
+                rows.append(coupled_idx)
+                cols.append(coupled_nbr)
+                vals.append(coeff)
 
         rows.append(active_idx)
         cols.append(active_idx)
@@ -250,6 +281,7 @@ def _compute_flux(
     diff_coeff: np.ndarray,
     direction: int,
     dx: tuple[float, float, float],
+    bc_inlet_outlet: str = "DirichletExternal",
 ) -> tuple[float, float, float]:
     """Compute inlet flux, outlet flux, and D_eff from the solved potential."""
     shape = active_mask.shape  # (Nz, Ny, Nx)
@@ -285,9 +317,13 @@ def _compute_flux(
         grad = (sol[right_sl_t][both_active] - sol[left_sl_t][both_active]) / dx[direction]
         plane_fluxes[p] = np.sum(-D_face * grad * cross_area)
 
-    conductance = 2.0 * active_mask * diff_coeff * cross_area / dx[direction]
-    flux_in = -float(np.sum(np.take(conductance * sol, 0, axis=direction)))
-    flux_out = -float(np.sum(np.take(conductance * (1.0 - sol), -1, axis=direction)))
+    if bc_inlet_outlet == "DirichletCellCenter" and n_planes > 0:
+        flux_in = float(plane_fluxes[0])
+        flux_out = float(plane_fluxes[-1])
+    else:
+        conductance = 2.0 * active_mask * diff_coeff * cross_area / dx[direction]
+        flux_in = -float(np.sum(np.take(conductance * sol, 0, axis=direction)))
+        flux_out = -float(np.sum(np.take(conductance * (1.0 - sol), -1, axis=direction)))
 
     if n_planes > 0:
         avg_flux = float(np.mean(np.abs(plane_fluxes)))
@@ -441,6 +477,7 @@ def solve_tortuosity(
     phase_diffusivities: Optional[Mapping[int, float]] = None,
     return_field: bool = True,
     return_flux: bool = False,
+    bc_inlet_outlet: str = "DirichletExternal",
 ) -> dict:
     """Compute tortuosity and effective diffusivity along NumPy axis *direction* (0=z, 1=y, 2=x)."""
     data = np.ascontiguousarray(data, dtype=np.int32)
@@ -478,7 +515,9 @@ def solve_tortuosity(
     else:
         diff_coeff = np.where(active_mask == 1, 1.0, 0.0)
 
-    A_sp, rhs = _build_laplacian(active_mask, diff_coeff, direction, dx)
+    A_sp, rhs = _build_laplacian(
+        active_mask, diff_coeff, direction, dx, bc_inlet_outlet=bc_inlet_outlet
+    )
 
     coords = (np.arange(shape[direction], dtype=np.float64) + 0.5) / max(shape[direction], 1)
     bcast_shape = [1, 1, 1]
@@ -492,7 +531,9 @@ def solve_tortuosity(
         A_sp, rhs, x0, tol=tol, maxiter=maxiter
     )
 
-    flux_in, flux_out, D_eff = _compute_flux(solution, active_mask, diff_coeff, direction, dx)
+    flux_in, flux_out, D_eff = _compute_flux(
+        solution, active_mask, diff_coeff, direction, dx, bc_inlet_outlet=bc_inlet_outlet
+    )
 
     d_scale = float(np.max(diff_coeff))
     if D_eff > 1e-15 * max(d_scale, 1e-300):

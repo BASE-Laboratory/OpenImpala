@@ -9,6 +9,7 @@
 #include <vector> // Needed for Vector<IntVect> in helper functions
 #include <limits> // Needed for std::numeric_limits
 #include <map>    // Needed for phase-coefficient mapping
+#include <optional>
 
 #include <AMReX.H>
 #include <AMReX_iMultiFab.H>
@@ -80,7 +81,8 @@ public:
                     const SolverType solvertype, const std::string& resultspath,
                     const amrex::Real vlo = 0.0, const amrex::Real vhi = 1.0, int verbose = 0,
                     bool write_plotfile = false, const PrecondType precond_type = PrecondType::SMG,
-                    const std::map<int, amrex::Real>& phase_coeffs = {});
+                    const std::map<int, amrex::Real>& phase_coeffs = {},
+                    std::optional<BCType> bc_inlet_outlet = std::nullopt);
 
     /** Destructor. Base class handles HYPRE resource cleanup. */
     virtual ~TortuosityHypre() override = default;
