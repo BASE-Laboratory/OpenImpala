@@ -125,6 +125,8 @@ public:
 
     /// Summary payload for rigorous greyscale transport bounds [J^-, J^+] in a flow direction.
     struct CertifiedBoundsJSONData {
+        bool feasible = true;
+        Real feasibility_violation = 0.0;
         Real j_lower = 0.0;
         Real j_upper = 1.0;
         Real primal_lower = 0.0;
@@ -280,16 +282,30 @@ public:
 
         for (const auto& [dir, cb] : m_certified_bounds) {
             auto& cobj = results[dir]["certified_bounds"];
-            cobj["J_lower"] = cb.j_lower;
-            cobj["J_upper"] = cb.j_upper;
-            cobj["primal_lower"] = cb.primal_lower;
-            cobj["primal_upper"] = cb.primal_upper;
-            cobj["phi_bounds"] = {cb.phi_min, cb.phi_max};
-            if (cb.tau_upper_finite && std::isfinite(cb.tau_upper)) {
-                cobj["tortuosity_interval"] = {cb.tau_lower, cb.tau_upper};
+            cobj["feasible"] = cb.feasible;
+            cobj["feasibility_violation"] = cb.feasibility_violation;
+            if (cb.feasible && std::isfinite(cb.j_lower) && std::isfinite(cb.j_upper)) {
+                cobj["J_lower"] = cb.j_lower;
+                cobj["J_upper"] = cb.j_upper;
+                cobj["primal_lower"] = cb.primal_lower;
+                cobj["primal_upper"] = cb.primal_upper;
+                cobj["phi_bounds"] = {cb.phi_min, cb.phi_max};
+                if (cb.tau_upper_finite && std::isfinite(cb.tau_upper)) {
+                    cobj["tortuosity_interval"] = {cb.tau_lower, cb.tau_upper};
+                } else {
+                    const nlohmann::ordered_json tau_lo_j =
+                        std::isfinite(cb.tau_lower) ? nlohmann::ordered_json(cb.tau_lower)
+                                                    : nlohmann::ordered_json(nullptr);
+                    cobj["tortuosity_interval"] =
+                        nlohmann::ordered_json::array({tau_lo_j, nullptr});
+                }
             } else {
-                cobj["tortuosity_interval"] =
-                    nlohmann::ordered_json::array({cb.tau_lower, nullptr});
+                cobj["J_lower"] = nullptr;
+                cobj["J_upper"] = nullptr;
+                cobj["primal_lower"] = nullptr;
+                cobj["primal_upper"] = nullptr;
+                cobj["phi_bounds"] = nlohmann::ordered_json::array({nullptr, nullptr});
+                cobj["tortuosity_interval"] = nlohmann::ordered_json::array({nullptr, nullptr});
             }
             cobj["dual_gap_rel"] = {{"lower", cb.dual_gap_rel_lower},
                                     {"upper", cb.dual_gap_rel_upper}};
@@ -304,9 +320,14 @@ public:
             cobj["fista_iters"] = {{"lower", cb.fista_iters_lower},
                                    {"upper", cb.fista_iters_upper}};
             if (m_physics.bulk_property != 1.0) {
-                cobj[m_physics.eff_property_label + "_interval"] = {
-                    m_physics.effectiveProperty(cb.j_lower),
-                    m_physics.effectiveProperty(cb.j_upper)};
+                if (cb.feasible && std::isfinite(cb.j_lower) && std::isfinite(cb.j_upper)) {
+                    cobj[m_physics.eff_property_label + "_interval"] = {
+                        m_physics.effectiveProperty(cb.j_lower),
+                        m_physics.effectiveProperty(cb.j_upper)};
+                } else {
+                    cobj[m_physics.eff_property_label + "_interval"] =
+                        nlohmann::ordered_json::array({nullptr, nullptr});
+                }
             }
         }
 

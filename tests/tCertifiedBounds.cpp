@@ -4,6 +4,7 @@
  */
 
 #include "CertifiedBounds.H"
+#include "ImageLoader.H"
 #include "RawReader.H"
 #include "TortuosityMLMG.H"
 
@@ -14,9 +15,11 @@
 #include <AMReX_Loop.H>
 #include <AMReX_MultiFab.H>
 #include <AMReX_ParallelDescriptor.H>
+#include <AMReX_ParmParse.H>
 #include <AMReX_Print.H>
 #include <AMReX_Reduce.H>
 #include <HYPRE.h>
+#include <tiffio.h>
 
 #include <cmath>
 #include <cstdint>
@@ -294,6 +297,175 @@ void testRawGreyscaleRead() {
     }
 }
 
+void testHardeningEdgeCases() {
+    // 1. Infeasible error budget (sharp 0/1 checkerboard under psf_sigma_fine=1.5 with tiny eps)
+    {
+        amrex::Box dom(amrex::IntVect(0, 0, 0), amrex::IntVect(7, 7, 7));
+        amrex::RealBox rb({AMREX_D_DECL(0.0, 0.0, 0.0)}, {AMREX_D_DECL(8.0, 8.0, 8.0)});
+        amrex::Array<int, AMREX_SPACEDIM> is_per{AMREX_D_DECL(0, 0, 0)};
+        amrex::Geometry geom(dom, &rb, amrex::CoordSys::cartesian, is_per.data());
+        amrex::BoxArray ba(dom);
+        ba.maxSize(4);
+        amrex::DistributionMapping dm(ba);
+        amrex::MultiFab mf_u(ba, dm, 1, 0);
+        for (amrex::MFIter mfi(mf_u); mfi.isValid(); ++mfi) {
+            const amrex::Box& bx = mfi.validbox();
+            const auto ua = mf_u.array(mfi);
+            amrex::ParallelFor(bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                ua(i, j, k, 0) = ((i + j + k) % 2 == 0) ? 1.0 : 0.0;
+            });
+        }
+
+        CertifiedBoundsConfig cfg;
+        cfg.refinement = 1;
+        cfg.psf_sigma_fine = 1.5;
+        cfg.eps = 0.002;
+        cfg.sigma_ratio = 0.01;
+        cfg.max_fista_iters = 20;
+        const auto res = CertifiedBoundsSolver::certify(geom, ba, dm, mf_u, Direction::Z, cfg);
+        AMREX_ALWAYS_ASSERT(!res.feasible);
+        AMREX_ALWAYS_ASSERT(res.feasibility_violation > 0.05);
+        AMREX_ALWAYS_ASSERT(std::isnan(res.j_lower));
+        AMREX_ALWAYS_ASSERT(std::isnan(res.j_upper));
+    }
+
+    // 2. sigma_ratio == 0 immunity to global ParmParse("mlmg") and ParmParse("tortuosity")
+    {
+        amrex::ParmParse pp_mlmg("mlmg");
+        pp_mlmg.add("eps", 0.5);
+        pp_mlmg.add("precision", std::string("float32"));
+        amrex::ParmParse pp_tort("tortuosity");
+        pp_tort.add("remspot_passes", 4);
+
+        amrex::Box dom(amrex::IntVect(0, 0, 0), amrex::IntVect(7, 7, 7));
+        amrex::RealBox rb({AMREX_D_DECL(0.0, 0.0, 0.0)}, {AMREX_D_DECL(8.0, 8.0, 8.0)});
+        amrex::Array<int, AMREX_SPACEDIM> is_per{AMREX_D_DECL(0, 0, 0)};
+        amrex::Geometry geom(dom, &rb, amrex::CoordSys::cartesian, is_per.data());
+        amrex::BoxArray ba(dom);
+        ba.maxSize(4);
+        amrex::DistributionMapping dm(ba);
+        amrex::MultiFab mf_u(ba, dm, 1, 0);
+        for (amrex::MFIter mfi(mf_u); mfi.isValid(); ++mfi) {
+            const amrex::Box& bx = mfi.validbox();
+            const auto ua = mf_u.array(mfi);
+            amrex::ParallelFor(bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                // Single-voxel percolating column along Z (would be wiped out by remspot_passes=4!)
+                ua(i, j, k, 0) = (i == 3 && j == 3) ? 1.0 : 0.0;
+            });
+        }
+
+        CertifiedBoundsConfig cfg;
+        cfg.refinement = 1;
+        cfg.psf_sigma_fine = 0.0;
+        cfg.eps = 0.05;
+        cfg.sigma_ratio = 0.0;
+        cfg.inner_tol = 1.0e-12;
+        cfg.max_fista_iters = 20;
+        cfg.check_every = 10;
+        const auto res = CertifiedBoundsSolver::certify(geom, ba, dm, mf_u, Direction::Z, cfg);
+        AMREX_ALWAYS_ASSERT(res.feasible);
+        AMREX_ALWAYS_ASSERT(res.lower.solver_rel_residual < 1.0e-10);
+        AMREX_ALWAYS_ASSERT(std::abs(res.j_lower - (1.0 / 64.0)) < 1.0e-9);
+
+        (void)pp_mlmg.remove("eps");
+        (void)pp_mlmg.remove("precision");
+        (void)pp_tort.remove("remspot_passes");
+    }
+
+    // 3. Anisotropic voxel spacing (dx=2.0, dy=0.5, dz=1.0): MLMG == HYPRE & finite-diff gradient
+    {
+        amrex::Box dom(amrex::IntVect(0, 0, 0), amrex::IntVect(5, 5, 5));
+        amrex::RealBox rb({AMREX_D_DECL(0.0, 0.0, 0.0)}, {AMREX_D_DECL(12.0, 3.0, 6.0)});
+        amrex::Array<int, AMREX_SPACEDIM> is_per{AMREX_D_DECL(0, 0, 0)};
+        amrex::Geometry geom(dom, &rb, amrex::CoordSys::cartesian, is_per.data());
+        amrex::BoxArray ba(dom);
+        ba.maxSize(4);
+        amrex::DistributionMapping dm(ba);
+        amrex::MultiFab mf_th(ba, dm, 1, 0);
+        amrex::MultiFab mf_d(ba, dm, 1, 0);
+        amrex::MultiFab mf_g_mlmg(ba, dm, 1, 0);
+        amrex::MultiFab mf_g_hypre(ba, dm, 1, 0);
+        for (amrex::MFIter mfi(mf_th); mfi.isValid(); ++mfi) {
+            const amrex::Box& bx = mfi.validbox();
+            const auto ta = mf_th.array(mfi);
+            const auto da = mf_d.array(mfi);
+            amrex::ParallelFor(bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                ta(i, j, k, 0) = 0.2 + 0.6 * std::sin(0.7 * (i + 1) + 0.5 * (j + 1) + 0.3 * k) *
+                                           std::sin(0.7 * (i + 1) + 0.5 * (j + 1) + 0.3 * k);
+                da(i, j, k, 0) = std::cos(0.4 * i - 0.6 * j + 0.5 * k);
+            });
+        }
+
+        VariationalNetworkObjective net_m(geom, ba, dm, Direction::Z, false, SolverType::PCG,
+                                          1.0e-13, 300, 0);
+        VariationalNetworkObjective net_h(geom, ba, dm, Direction::Z, true, SolverType::PCG,
+                                          1.0e-13, 300, 0);
+        const auto ev_m = net_m.evalLower(mf_th, 1.0, 0.05, mf_g_mlmg);
+        const auto ev_h = net_h.evalLower(mf_th, 1.0, 0.05, mf_g_hypre);
+        AMREX_ALWAYS_ASSERT(std::abs(ev_m.objective - ev_h.objective) / ev_m.objective < 1.0e-9);
+
+        const amrex::Real h_fd = 1.0e-6;
+        amrex::MultiFab mf_p(ba, dm, 1, 0);
+        amrex::MultiFab mf_m(ba, dm, 1, 0);
+        amrex::MultiFab mf_gtmp(ba, dm, 1, 0);
+        amrex::MultiFab::LinComb(mf_p, 1.0, mf_th, 0, h_fd, mf_d, 0, 0, 1, 0);
+        amrex::MultiFab::LinComb(mf_m, 1.0, mf_th, 0, -h_fd, mf_d, 0, 0, 1, 0);
+        const auto fp = net_m.evalLower(mf_p, 1.0, 0.05, mf_gtmp).objective;
+        const auto fm = net_m.evalLower(mf_m, 1.0, 0.05, mf_gtmp).objective;
+        const amrex::Real fd = (fp - fm) / (2.0 * h_fd);
+        const amrex::Real an = dotMF(mf_g_mlmg, mf_d);
+        AMREX_ALWAYS_ASSERT(std::abs(fd - an) / std::max<amrex::Real>(1.0, std::abs(an)) < 1.0e-6);
+    }
+
+    // 4. Multi-page UINT8 TIFF stack readGreyscale + loadGreyscaleImage raw scale metadata
+    const std::string tif_path =
+        (std::filesystem::temp_directory_path() / "oi_tcert_multipage_u8.tif").string();
+    if (amrex::ParallelDescriptor::IOProcessor()) {
+        TIFF* tif = TIFFOpen(tif_path.c_str(), "w");
+        AMREX_ALWAYS_ASSERT(tif != nullptr);
+        std::vector<std::uint8_t> row(8);
+        for (int k = 0; k < 8; ++k) {
+            TIFFSetField(tif, TIFFTAG_IMAGEWIDTH, 8);
+            TIFFSetField(tif, TIFFTAG_IMAGELENGTH, 8);
+            TIFFSetField(tif, TIFFTAG_BITSPERSAMPLE, 8);
+            TIFFSetField(tif, TIFFTAG_SAMPLESPERPIXEL, 1);
+            TIFFSetField(tif, TIFFTAG_SAMPLEFORMAT, SAMPLEFORMAT_UINT);
+            TIFFSetField(tif, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
+            TIFFSetField(tif, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK);
+            TIFFSetField(tif, TIFFTAG_ROWSPERSTRIP, 8);
+            for (int j = 0; j < 8; ++j) {
+                for (int i = 0; i < 8; ++i) {
+                    row[static_cast<std::size_t>(i)] =
+                        static_cast<std::uint8_t>((k * 25 + j * 3 + i) % 256);
+                }
+                AMREX_ALWAYS_ASSERT(
+                    TIFFWriteScanline(tif, row.data(), static_cast<uint32_t>(j), 0) == 1);
+            }
+            AMREX_ALWAYS_ASSERT(TIFFWriteDirectory(tif) == 1);
+        }
+        TIFFClose(tif);
+    }
+    amrex::ParallelDescriptor::Barrier();
+
+    const GreyscaleImageData gimg = loadGreyscaleImage(tif_path, "image", 4, 0.0, 0.0, 0);
+    AMREX_ALWAYS_ASSERT(std::abs(gimg.raw_base - 0.0) < 1.0e-15);
+    AMREX_ALWAYS_ASSERT(std::abs(gimg.raw_inv_span - (1.0 / 255.0)) < 1.0e-15);
+    for (amrex::MFIter mfi(gimg.mf_u); mfi.isValid(); ++mfi) {
+        const amrex::Box& bx = mfi.validbox();
+        const auto ua = gimg.mf_u.const_array(mfi);
+        amrex::LoopOnCpu(bx, [&](int i, int j, int k) {
+            const amrex::Real expected =
+                static_cast<amrex::Real>((k * 25 + j * 3 + i) % 256) / 255.0;
+            AMREX_ALWAYS_ASSERT(std::abs(ua(i, j, k, 0) - expected) < 1.0e-12);
+        });
+    }
+
+    amrex::ParallelDescriptor::Barrier();
+    if (amrex::ParallelDescriptor::IOProcessor()) {
+        std::filesystem::remove(tif_path);
+    }
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -304,6 +476,7 @@ int main(int argc, char* argv[]) {
         testVariationalGradientAndHypreParity();
         testCertifiedTwinsEnclosure();
         testRawGreyscaleRead();
+        testHardeningEdgeCases();
         if (amrex::ParallelDescriptor::IOProcessor()) {
             amrex::Print() << "tCertifiedBounds: ALL CHECKS PASSED\n";
         }

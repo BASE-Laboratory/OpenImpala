@@ -53,13 +53,87 @@ int reflectIndex(int idx, int n) noexcept {
     return idx;
 }
 
-amrex::Geometry makeUnitNonPeriodicGeometry(const amrex::Box& domain) {
+amrex::Geometry makeRefinedNonPeriodicGeometry(const amrex::Geometry& geom_base, int refinement) {
+    const amrex::Box dom =
+        (refinement > 1) ? amrex::refine(geom_base.Domain(), refinement) : geom_base.Domain();
+    const amrex::RealBox& rb_in = geom_base.ProbDomain();
+    amrex::Real hi_x = rb_in.hi(0) - rb_in.lo(0);
+    amrex::Real hi_y = rb_in.hi(1) - rb_in.lo(1);
+    amrex::Real hi_z = rb_in.hi(2) - rb_in.lo(2);
+    if (!(hi_x > 0.0 && hi_y > 0.0 && hi_z > 0.0)) {
+        hi_x = static_cast<amrex::Real>(dom.length(0));
+        hi_y = static_cast<amrex::Real>(dom.length(1));
+        hi_z = static_cast<amrex::Real>(dom.length(2));
+    }
+    amrex::RealBox rb({AMREX_D_DECL(0.0, 0.0, 0.0)}, {AMREX_D_DECL(hi_x, hi_y, hi_z)});
+    amrex::Array<int, AMREX_SPACEDIM> is_per{AMREX_D_DECL(0, 0, 0)};
+    return amrex::Geometry(dom, &rb, amrex::CoordSys::cartesian, is_per.data());
+}
+
+amrex::Geometry makeNormalizedNonPeriodicGeometry(const amrex::Geometry& geom_fine, Direction dir) {
+    const amrex::Box& domain = geom_fine.Domain();
+    const int idir = static_cast<int>(dir);
+    amrex::Real h[AMREX_SPACEDIM] = {
+        AMREX_D_DECL(geom_fine.CellSize(0), geom_fine.CellSize(1), geom_fine.CellSize(2))};
+    if (!(h[0] > 0.0 && h[1] > 0.0 && h[2] > 0.0)) {
+        h[0] = 1.0;
+        h[1] = 1.0;
+        h[2] = 1.0;
+    }
+    const amrex::Real h_dir = h[idir];
     amrex::RealBox rb({AMREX_D_DECL(0.0, 0.0, 0.0)},
-                      {AMREX_D_DECL(static_cast<amrex::Real>(domain.length(0)),
-                                    static_cast<amrex::Real>(domain.length(1)),
-                                    static_cast<amrex::Real>(domain.length(2)))});
+                      {AMREX_D_DECL(static_cast<amrex::Real>(domain.length(0)) * (h[0] / h_dir),
+                                    static_cast<amrex::Real>(domain.length(1)) * (h[1] / h_dir),
+                                    static_cast<amrex::Real>(domain.length(2)) * (h[2] / h_dir))});
     amrex::Array<int, AMREX_SPACEDIM> is_per{AMREX_D_DECL(0, 0, 0)};
     return amrex::Geometry(domain, &rb, amrex::CoordSys::cartesian, is_per.data());
+}
+
+amrex::Real evalFarkasNormalizedDual(const SeparableBlurBinOperator& sop,
+                                     const amrex::MultiFab& mf_y, const amrex::MultiFab& mf_lo,
+                                     const amrex::MultiFab& mf_hi) {
+    const amrex::Real y_inf = mf_y.norm0(0, 0, false);
+    if (!(y_inf > 0.0) || !std::isfinite(y_inf)) {
+        return 0.0;
+    }
+    const amrex::Real scale = 1.0 / std::max<amrex::Real>(y_inf, 1.0);
+    amrex::MultiFab mf_aty(sop.fineBoxArray(), sop.DistributionMap(), 1, 0);
+    sop.adj(mf_y, mf_aty);
+
+    amrex::Real best_d0 = 0.0;
+    using Tuple1 = amrex::GpuTuple<amrex::Real>;
+    for (const amrex::Real sign : {scale, -scale}) {
+        amrex::ReduceOps<amrex::ReduceOpSum> f_op;
+        amrex::ReduceData<amrex::Real> f_data(f_op);
+        for (amrex::MFIter mfi(mf_aty, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+            const amrex::Box& bx = mfi.tilebox();
+            const auto atya = mf_aty.const_array(mfi);
+            f_op.eval(bx, f_data, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                return Tuple1{std::min<amrex::Real>(-sign * atya(i, j, k, 0), 0.0)};
+            });
+        }
+        const amrex::Real fine_term = amrex::get<0>(f_data.value());
+
+        amrex::ReduceOps<amrex::ReduceOpSum> c_op;
+        amrex::ReduceData<amrex::Real> c_data(c_op);
+        for (amrex::MFIter mfi(mf_y, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+            const amrex::Box& bx = mfi.tilebox();
+            const auto ya = mf_y.const_array(mfi);
+            const auto loa = mf_lo.const_array(mfi);
+            const auto hia = mf_hi.const_array(mfi);
+            c_op.eval(bx, c_data, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                const amrex::Real sy = sign * ya(i, j, k, 0);
+                return Tuple1{std::max<amrex::Real>(sy, 0.0) * loa(i, j, k, 0) +
+                              std::min<amrex::Real>(sy, 0.0) * hia(i, j, k, 0)};
+            });
+        }
+        const amrex::Real coarse_term = amrex::get<0>(c_data.value());
+
+        amrex::Real parts[2] = {fine_term, coarse_term};
+        amrex::ParallelDescriptor::ReduceRealSum(parts, 2);
+        best_d0 = std::max(best_d0, parts[0] + parts[1]);
+    }
+    return best_d0;
 }
 
 void buildSparseTableFromDense(const std::vector<amrex::Real>& dense, int n_rows, int n_cols,
@@ -739,7 +813,7 @@ VariationalNetworkObjective::VariationalNetworkObjective(
     const amrex::Geometry& geom_fine, const amrex::BoxArray& ba_fine,
     const amrex::DistributionMapping& dm_fine, Direction dir, bool use_hypre,
     SolverType hypre_solver, amrex::Real inner_tol, int inner_maxiter, int verbose)
-    : m_geom_unit(makeUnitNonPeriodicGeometry(geom_fine.Domain())), m_ba(ba_fine), m_dm(dm_fine),
+    : m_geom_unit(makeNormalizedNonPeriodicGeometry(geom_fine, dir)), m_ba(ba_fine), m_dm(dm_fine),
       m_dir(dir), m_use_hypre(use_hypre), m_hypre_solver(hypre_solver), m_inner_tol(inner_tol),
       m_inner_maxiter(inner_maxiter), m_verbose(verbose), m_mf_dc(ba_fine, dm_fine, 1, 1) {
     const amrex::Box& dom = m_geom_unit.Domain();
@@ -747,6 +821,10 @@ VariationalNetworkObjective::VariationalNetworkObjective(
     const amrex::Real n_dir = static_cast<amrex::Real>(dom.length(idir));
     const amrex::Real n_cross = static_cast<amrex::Real>(dom.numPts()) / n_dir;
     m_j_uniform = n_cross / n_dir;
+    for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+        const amrex::Real hd = m_geom_unit.CellSize(d);
+        m_axis_weight[d] = 1.0 / (hd * hd);
+    }
     m_mf_dc.setVal(1.0);
 }
 
@@ -802,6 +880,7 @@ VariationalEval VariationalNetworkObjective::evalLower(const amrex::MultiFab& mf
     const int dom_lo_dir = dom.smallEnd(idir);
     const int dom_hi_dir = dom.bigEnd(idir);
     const amrex::Real drho = (1.0 / s1) - (1.0 / s2);
+    const auto w_ax = m_axis_weight;
 
     amrex::ReduceOps<amrex::ReduceOpSum, amrex::ReduceOpSum, amrex::ReduceOpSum, amrex::ReduceOpSum>
         rop;
@@ -831,12 +910,15 @@ VariationalEval VariationalNetworkObjective::evalLower(const amrex::MultiFab& mf
                 const int nk = k + offsets[nb][2];
                 if (dom.contains(amrex::IntVect(ni, nj, nk))) {
                     const amrex::Real dq = dca(ni, nj, nk, 0);
-                    const amrex::Real g = (dp + dq > 0.0) ? (2.0 * dp * dq / (dp + dq)) : 0.0;
+                    const amrex::Real g0 = (dp + dq > 0.0) ? (2.0 * dp * dq / (dp + dq)) : 0.0;
+                    const amrex::Real w_nb = w_ax[nb / 2];
+                    const amrex::Real g = w_nb * g0;
                     const amrex::Real dv = vp - va(ni, nj, nk, 0);
                     const amrex::Real flux = g * dv;
-                    j_loc += 0.5 * g * dv * dv;
+                    const amrex::Real g0_dv = g0 * dv;
+                    j_loc += 0.5 * flux * dv;
                     rv += flux;
-                    q2 += flux * flux;
+                    q2 += w_nb * g0_dv * g0_dv;
                 }
             }
 
@@ -904,6 +986,7 @@ VariationalEval VariationalNetworkObjective::evalUpper(const amrex::MultiFab& mf
     const int dom_hi_dir = dom.bigEnd(idir);
     const amrex::Real n_dir = static_cast<amrex::Real>(dom.length(idir));
     const amrex::Real ds = s1 - s2;
+    const auto w_ax = m_axis_weight;
 
     amrex::ReduceOps<amrex::ReduceOpSum, amrex::ReduceOpSum, amrex::ReduceOpSum, amrex::ReduceOpSum,
                      amrex::ReduceOpMin>
@@ -934,12 +1017,15 @@ VariationalEval VariationalNetworkObjective::evalUpper(const amrex::MultiFab& mf
                 const int nk = k + offsets[nb][2];
                 if (dom.contains(amrex::IntVect(ni, nj, nk))) {
                     const amrex::Real aq = dca(ni, nj, nk, 0);
-                    const amrex::Real g = (ap + aq > 0.0) ? (2.0 * ap * aq / (ap + aq)) : 0.0;
+                    const amrex::Real g0 = (ap + aq > 0.0) ? (2.0 * ap * aq / (ap + aq)) : 0.0;
+                    const amrex::Real w_nb = w_ax[nb / 2];
+                    const amrex::Real g = w_nb * g0;
                     const amrex::Real dv = vp - va(ni, nj, nk, 0);
                     const amrex::Real flux = g * dv;
-                    j_loc += 0.5 * g * dv * dv;
+                    const amrex::Real g0_dv = g0 * dv;
+                    j_loc += 0.5 * flux * dv;
                     rv += flux;
-                    q2 += flux * flux;
+                    q2 += w_nb * g0_dv * g0_dv;
                 }
             }
 
@@ -1057,10 +1143,9 @@ SeparableBlurBinOperator::SeparableBlurBinOperator(const amrex::Geometry& geom_c
                                                    const amrex::DistributionMapping& dm_coarse,
                                                    int refinement, amrex::Real psf_sigma_fine,
                                                    amrex::Real truncate)
-    : m_geom_coarse(makeUnitNonPeriodicGeometry(geom_coarse.Domain())),
-      m_geom_fine(makeUnitNonPeriodicGeometry(amrex::refine(geom_coarse.Domain(), refinement))),
-      m_ba_coarse(ba_coarse), m_ba_fine(amrex::refine(ba_coarse, refinement)), m_dm(dm_coarse),
-      m_refinement(refinement) {
+    : m_geom_coarse(makeRefinedNonPeriodicGeometry(geom_coarse, 1)),
+      m_geom_fine(makeRefinedNonPeriodicGeometry(geom_coarse, refinement)), m_ba_coarse(ba_coarse),
+      m_ba_fine(amrex::refine(ba_coarse, refinement)), m_dm(dm_coarse), m_refinement(refinement) {
     const amrex::Box dom_c = m_geom_coarse.Domain();
     AMREX_ALWAYS_ASSERT_WITH_MESSAGE(dom_c.smallEnd() == amrex::IntVect::TheZeroVector(),
                                      "SeparableBlurBinOperator requires 0-based domain indexing");
@@ -1075,10 +1160,9 @@ SeparableBlurBinOperator::SeparableBlurBinOperator(
     const amrex::DistributionMapping& dm_coarse, int refinement,
     const std::vector<amrex::Real>& mat_x, const std::vector<amrex::Real>& mat_y,
     const std::vector<amrex::Real>& mat_z, int ghost_radius_fine)
-    : m_geom_coarse(makeUnitNonPeriodicGeometry(geom_coarse.Domain())),
-      m_geom_fine(makeUnitNonPeriodicGeometry(amrex::refine(geom_coarse.Domain(), refinement))),
-      m_ba_coarse(ba_coarse), m_ba_fine(amrex::refine(ba_coarse, refinement)), m_dm(dm_coarse),
-      m_refinement(refinement) {
+    : m_geom_coarse(makeRefinedNonPeriodicGeometry(geom_coarse, 1)),
+      m_geom_fine(makeRefinedNonPeriodicGeometry(geom_coarse, refinement)), m_ba_coarse(ba_coarse),
+      m_ba_fine(amrex::refine(ba_coarse, refinement)), m_dm(dm_coarse), m_refinement(refinement) {
     const amrex::Box dom_c = m_geom_coarse.Domain();
     AMREX_ALWAYS_ASSERT_WITH_MESSAGE(dom_c.smallEnd() == amrex::IntVect::TheZeroVector(),
                                      "SeparableBlurBinOperator requires 0-based domain indexing");
@@ -1338,7 +1422,11 @@ amrex::Real CertifiedBoundsSolver::separableExactDualLB(
     const amrex::BoxArray& ba_f = sop.fineBoxArray();
     const amrex::DistributionMapping& dm = sop.DistributionMap();
 
-    const amrex::Real c_scale = std::max<amrex::Real>(mf_c.norm0(0, 0, false), 1.0e-30);
+    const amrex::Real c_norm0 = mf_c.norm0(0, 0, false);
+    const amrex::Real c_scale =
+        (c_norm0 > 0.0)
+            ? c_norm0
+            : (1.0 / static_cast<amrex::Real>(std::max<long long>(1LL, sop.numFineCells())));
     const amrex::Real kappa = std::max<amrex::Real>(
         1.0, static_cast<amrex::Real>(sop.numFineCells()) /
                  static_cast<amrex::Real>(std::max<long long>(1LL, sop.numCoarseCells())));
@@ -1510,7 +1598,19 @@ CertifiedBoundsResult CertifiedBoundsSolver::certify(const amrex::Geometry& geom
     AMREX_ALWAYS_ASSERT_WITH_MESSAGE(cfg.s1 > 0.0, "cert.s1 must be > 0");
     AMREX_ALWAYS_ASSERT_WITH_MESSAGE(cfg.sigma_ratio >= 0.0, "cert.sigma_ratio must be >= 0");
 
-    SeparableBlurBinOperator sop(geom_coarse, ba_coarse, dm_coarse, cfg.refinement,
+    amrex::Geometry geom_c_eff = geom_coarse;
+    if (cfg.voxel_size[0] > 0.0 && cfg.voxel_size[1] > 0.0 && cfg.voxel_size[2] > 0.0) {
+        const amrex::Box& dom_c = geom_coarse.Domain();
+        amrex::RealBox rb_c(
+            {AMREX_D_DECL(0.0, 0.0, 0.0)},
+            {AMREX_D_DECL(static_cast<amrex::Real>(dom_c.length(0)) * cfg.voxel_size[0],
+                          static_cast<amrex::Real>(dom_c.length(1)) * cfg.voxel_size[1],
+                          static_cast<amrex::Real>(dom_c.length(2)) * cfg.voxel_size[2])});
+        amrex::Array<int, AMREX_SPACEDIM> is_per_c{AMREX_D_DECL(0, 0, 0)};
+        geom_c_eff.define(dom_c, &rb_c, amrex::CoordSys::cartesian, is_per_c.data());
+    }
+
+    SeparableBlurBinOperator sop(geom_c_eff, ba_coarse, dm_coarse, cfg.refinement,
                                  cfg.psf_sigma_fine, cfg.psf_truncate);
     const amrex::BoxArray& ba_f = sop.fineBoxArray();
     const amrex::BoxArray& ba_c = sop.coarseBoxArray();
@@ -1548,6 +1648,37 @@ CertifiedBoundsResult CertifiedBoundsSolver::certify(const amrex::Geometry& geom
     amrex::MultiFab mf_th_mid(ba_f, dm, 1, 0);
     mf_th_mid.setVal(th_mid_val);
 
+    // Feasibility check on Theta_eps(u) = {0 <= theta <= 1 : ||A theta - u||_inf <= eps}
+    amrex::MultiFab mf_th_feas(ba_f, dm, 1, 0);
+    amrex::MultiFab mf_y_feas(ba_c, dm, 1, 0);
+    amrex::MultiFab mf_As_feas(ba_c, dm, 1, 0);
+    projectSeparablePolytope(sop, mf_th_mid, mf_lo, mf_hi, mf_th_feas, mf_y_feas, false, 150);
+    sop.fwd(mf_th_feas, mf_As_feas);
+
+    amrex::ReduceOps<amrex::ReduceOpMax> fv_op;
+    amrex::ReduceData<amrex::Real> fv_data(fv_op);
+    for (amrex::MFIter mfi(mf_As_feas, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+        const amrex::Box& bx = mfi.tilebox();
+        const auto asa = mf_As_feas.const_array(mfi);
+        const auto loa = mf_lo.const_array(mfi);
+        const auto hia = mf_hi.const_array(mfi);
+        fv_op.eval(bx, fv_data, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+            const amrex::Real v_lo = loa(i, j, k, 0) - asa(i, j, k, 0);
+            const amrex::Real v_hi = asa(i, j, k, 0) - hia(i, j, k, 0);
+            return Tuple1{std::max<amrex::Real>({0.0, v_lo, v_hi})};
+        });
+    }
+    amrex::Real feas_viol = amrex::get<0>(fv_data.value());
+    amrex::ParallelDescriptor::ReduceRealMax(feas_viol);
+
+    amrex::Real farkas_d0 = evalFarkasNormalizedDual(sop, mf_y_feas, mf_lo, mf_hi);
+    if (feas_viol > 1.0e-6 && farkas_d0 <= 1.0e-10) {
+        amrex::MultiFab mf_c_zero(ba_f, dm, 1, 0);
+        mf_c_zero.setVal(0.0);
+        separableExactDualLB(sop, mf_c_zero, mf_th_feas, mf_lo, mf_hi, mf_y_feas, true, 60);
+        farkas_d0 = std::max(farkas_d0, evalFarkasNormalizedDual(sop, mf_y_feas, mf_lo, mf_hi));
+    }
+
     // Certified global volume fraction bounds [phi_min, phi_max]
     const amrex::Real inv_nf =
         1.0 / static_cast<amrex::Real>(std::max<long long>(1LL, sop.numFineCells()));
@@ -1559,8 +1690,6 @@ CertifiedBoundsResult CertifiedBoundsSolver::certify(const amrex::Geometry& geom
     mf_c_uni.setVal(-inv_nf);
     const amrex::Real lb_neg =
         separableExactDualLB(sop, mf_c_uni, mf_th_mid, mf_lo, mf_hi, mf_y_phi, false, 25);
-    const amrex::Real phi_min = std::clamp<amrex::Real>(lb_pos, 0.0, 1.0);
-    const amrex::Real phi_max = std::clamp<amrex::Real>(-lb_neg, 0.0, 1.0);
 
     const amrex::Real s1 = cfg.s1;
     const amrex::Real s2_phys = cfg.sigma_ratio * s1;
@@ -1569,6 +1698,8 @@ CertifiedBoundsResult CertifiedBoundsSolver::certify(const amrex::Geometry& geom
 
     CertifiedBoundsResult result;
     result.direction = dir;
+    result.feasible = true;
+    result.feasibility_violation = feas_viol;
     result.eps = cfg.eps;
     result.refinement = cfg.refinement;
     result.psf_sigma_fine = cfg.psf_sigma_fine;
@@ -1576,6 +1707,38 @@ CertifiedBoundsResult CertifiedBoundsSolver::certify(const amrex::Geometry& geom
     result.s2 = s2_phys;
     result.delta_truncation = 0.0;
     result.j_uniform = j_uniform;
+
+    auto mark_infeasible = [](CertifiedBoundsResult& r) {
+        const amrex::Real nan_v = std::numeric_limits<amrex::Real>::quiet_NaN();
+        r.feasible = false;
+        r.phi_min = nan_v;
+        r.phi_max = nan_v;
+        r.j_lower = nan_v;
+        r.j_upper = nan_v;
+        r.tau_lower = nan_v;
+        r.tau_upper_finite = false;
+        r.tau_upper = nan_v;
+        r.lower.primal_value = nan_v;
+        r.lower.certified = nan_v;
+        r.lower.extensive_primal = nan_v;
+        r.lower.extensive_certified = nan_v;
+        r.upper.primal_value = nan_v;
+        r.upper.certified = nan_v;
+        r.upper.extensive_primal = nan_v;
+        r.upper.extensive_certified = nan_v;
+    };
+
+    const bool dual_infeasible = (farkas_d0 > 1.0e-10) || (lb_pos > -lb_neg + 1.0e-7) ||
+                                 (lb_pos > 1.0 + 1.0e-7) || (-lb_neg < -1.0e-7);
+    const bool primal_infeasible =
+        (feas_viol > std::max<amrex::Real>(1.0e-3, 0.25 * cfg.eps + 1.0e-5));
+    if (dual_infeasible || primal_infeasible) {
+        mark_infeasible(result);
+        return result;
+    }
+
+    const amrex::Real phi_min = std::clamp<amrex::Real>(lb_pos, 0.0, 1.0);
+    const amrex::Real phi_max = std::clamp<amrex::Real>(-lb_neg, 0.0, 1.0);
     result.phi_min = phi_min;
     result.phi_max = phi_max;
 
@@ -1601,7 +1764,9 @@ CertifiedBoundsResult CertifiedBoundsSolver::certify(const amrex::Geometry& geom
             result.j_lower = result.lower.certified;
         } else {
             // Strictly insulating solid (s2 = 0 on binary {0, 1}^n):
-            // Solve exact forward network on cells mathematically forced to chi_j = 1.
+            // Solve exact half-cell forward network on cells forced to chi_j = 1, using
+            // phase-free Float64 solver (immune to global ParmParse overrides) + DMP residual
+            // slack.
             const amrex::Real t_lo0 = amrex::second();
             amrex::iMultiFab mf_forced(ba_f, dm, 1, 1);
             sop.buildForcedConductingMask(mf_lo, mf_forced);
@@ -1617,24 +1782,127 @@ CertifiedBoundsResult CertifiedBoundsSolver::certify(const amrex::Geometry& geom
                 }
             }
 
-            PercolationCheck pc(sop.fineGeometry(), ba_f, dm, mf_forced, 1, dir, 0);
+            PercolationCheck pc(net_obj.unitGeometry(), ba_f, dm, mf_forced, 1, dir, 0);
             EndpointBoundSummary lo_sum;
             if (pc.percolates() && pc.activeVolumeFraction() > 0.0) {
-                TortuosityMLMG bin_solver(sop.fineGeometry(), ba_f, dm, mf_forced,
-                                          pc.activeVolumeFraction(), 1, dir, ".", 0.0, 1.0, 0,
-                                          false, cfg.inner_tol, cfg.inner_maxiter);
-                bin_solver.value();
-                const amrex::Real deff_forced =
-                    bin_solver.getSolverConverged()
-                        ? std::max<amrex::Real>(0.0, bin_solver.getEffectiveDiffusivity())
-                        : 0.0;
-                lo_sum.primal_value = deff_forced;
-                lo_sum.certified = deff_forced;
-                lo_sum.extensive_primal = deff_forced * norm_scale;
-                lo_sum.extensive_certified = deff_forced * norm_scale;
-                lo_sum.dual_lb_uncorrected = lo_sum.extensive_certified;
-                lo_sum.solver_rel_residual = bin_solver.getFinalRelativeResidualNorm();
+                const amrex::iMultiFab& mf_act = pc.activeMask();
+                amrex::MultiFab mf_dc_forced(ba_f, dm, 1, 1);
+                mf_dc_forced.setVal(0.0);
+                for (amrex::MFIter mfi(mf_dc_forced, amrex::TilingIfNotGPU()); mfi.isValid();
+                     ++mfi) {
+                    const amrex::Box& bx = mfi.tilebox();
+                    const auto dca = mf_dc_forced.array(mfi);
+                    const auto ma = mf_act.const_array(mfi);
+                    amrex::ParallelFor(bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                        dca(i, j, k, 0) = (ma(i, j, k, 0) != 0) ? s1 : 0.0;
+                    });
+                }
+                mf_dc_forced.FillBoundary(net_obj.unitGeometry().periodicity());
+
+                bool bin_converged = false;
+                const amrex::MultiFab* mf_v_ptr = nullptr;
+                std::unique_ptr<TortuosityMLMG> bin_mlmg;
+                std::unique_ptr<TortuosityHypre> bin_hypre;
+                if (cfg.use_hypre) {
+                    bin_hypre = std::make_unique<TortuosityHypre>(
+                        net_obj.unitGeometry(), ba_f, dm, mf_dc_forced, dir, cfg.hypre_solver, ".",
+                        1.0, 0.0, 0, false, PrecondType::PFMG, BCType::DirichletHalfCellFace,
+                        false);
+                    bin_hypre->setSolverTolerance(cfg.inner_tol);
+                    bin_hypre->setMaxIterations(cfg.inner_maxiter);
+                    bin_hypre->solve();
+                    bin_converged = bin_hypre->getSolverConverged();
+                    mf_v_ptr = &bin_hypre->getSolutionField();
+                } else {
+                    bin_mlmg = std::make_unique<TortuosityMLMG>(
+                        net_obj.unitGeometry(), ba_f, dm, mf_dc_forced, dir, ".", 1.0, 0.0, 0,
+                        false, cfg.inner_tol, cfg.inner_maxiter, 30, MLMGPrecision::Float64, false);
+                    bin_mlmg->setSolverTolerance(cfg.inner_tol);
+                    bin_mlmg->setMaxIterations(cfg.inner_maxiter);
+                    bin_mlmg->solve();
+                    bin_converged = bin_mlmg->getSolverConverged();
+                    mf_v_ptr = &bin_mlmg->getSolutionField();
+                }
+
+                const amrex::Box dom = net_obj.unitGeometry().Domain();
+                const int idir = static_cast<int>(dir);
+                const int dom_lo_dir = dom.smallEnd(idir);
+                const int dom_hi_dir = dom.bigEnd(idir);
+                const auto w_ax = net_obj.axisWeights();
+
+                amrex::ReduceOps<amrex::ReduceOpSum, amrex::ReduceOpSum, amrex::ReduceOpSum,
+                                 amrex::ReduceOpSum>
+                    b_rop;
+                amrex::ReduceData<amrex::Real, amrex::Real, amrex::Real, amrex::Real> b_rdata(
+                    b_rop);
+                using Tuple4 = amrex::GpuTuple<amrex::Real, amrex::Real, amrex::Real, amrex::Real>;
+
+                for (amrex::MFIter mfi(mf_dc_forced, amrex::TilingIfNotGPU()); mfi.isValid();
+                     ++mfi) {
+                    const amrex::Box& bx = mfi.tilebox();
+                    const auto ma = mf_act.const_array(mfi);
+                    const auto va = mf_v_ptr->const_array(mfi);
+                    b_rop.eval(bx, b_rdata, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                        if (ma(i, j, k, 0) == 0) {
+                            return Tuple4{0.0, 0.0, 0.0, 0.0};
+                        }
+                        const amrex::IntVect iv(i, j, k);
+                        const amrex::Real vp = va(i, j, k, 0);
+                        amrex::Real j_loc = 0.0;
+                        amrex::Real rv = 0.0;
+                        amrex::Real rhs_p = 0.0;
+                        const int offsets[6][3] = {{-1, 0, 0}, {1, 0, 0},  {0, -1, 0},
+                                                   {0, 1, 0},  {0, 0, -1}, {0, 0, 1}};
+                        for (int nb = 0; nb < 6; ++nb) {
+                            const int ni = i + offsets[nb][0];
+                            const int nj = j + offsets[nb][1];
+                            const int nk = k + offsets[nb][2];
+                            if (dom.contains(amrex::IntVect(ni, nj, nk)) &&
+                                ma(ni, nj, nk, 0) != 0) {
+                                const amrex::Real g = w_ax[nb / 2] * s1;
+                                const amrex::Real dv = vp - va(ni, nj, nk, 0);
+                                j_loc += 0.5 * g * dv * dv;
+                                rv += g * dv;
+                            }
+                        }
+                        if (iv[idir] == dom_lo_dir) {
+                            const amrex::Real gT = 2.0 * s1;
+                            const amrex::Real dvT = 1.0 - vp;
+                            j_loc += gT * dvT * dvT;
+                            rv += gT * (vp - 1.0);
+                            rhs_p += gT;
+                        }
+                        if (iv[idir] == dom_hi_dir) {
+                            const amrex::Real gB = 2.0 * s1;
+                            j_loc += gB * vp * vp;
+                            rv += gB * vp;
+                        }
+                        const amrex::Real v_opt = (rv < 0.0) ? 1.0 : 0.0;
+                        return Tuple4{j_loc, rv * rv, rhs_p * rhs_p, rv * (v_opt - vp)};
+                    });
+                }
+
+                auto bt = b_rdata.value();
+                amrex::Real b_sums[4] = {amrex::get<0>(bt), amrex::get<1>(bt), amrex::get<2>(bt),
+                                         amrex::get<3>(bt)};
+                amrex::ParallelDescriptor::ReduceRealSum(b_sums, 4);
+
+                const amrex::Real E_act = b_sums[0];
+                const amrex::Real rel_res =
+                    (b_sums[2] > 0.0) ? std::sqrt(b_sums[1] / b_sums[2]) : 0.0;
+                const amrex::Real cert_err = std::max<amrex::Real>(0.0, -2.0 * b_sums[3]);
+
+                lo_sum.solver_rel_residual = rel_res;
+                lo_sum.solver_cert_err = cert_err;
                 lo_sum.fista_iters = 1;
+                if (bin_converged) {
+                    const amrex::Real ext_cert = std::max<amrex::Real>(0.0, E_act - cert_err);
+                    lo_sum.extensive_primal = E_act;
+                    lo_sum.dual_lb_uncorrected = E_act;
+                    lo_sum.extensive_certified = ext_cert;
+                    lo_sum.primal_value = E_act / norm_scale;
+                    lo_sum.certified = std::clamp<amrex::Real>(ext_cert / norm_scale, 0.0, 1.0);
+                }
             }
             lo_sum.elapsed_s = amrex::second() - t_lo0;
             result.lower = std::move(lo_sum);
@@ -1669,7 +1937,12 @@ CertifiedBoundsResult CertifiedBoundsSolver::certify(const amrex::Geometry& geom
         up_sum.extensive_certified = ext_cert_J;
         up_sum.primal_value = ext_primal_J / norm_scale;
         up_sum.certified = std::clamp<amrex::Real>(ext_cert_J / norm_scale, 0.0, 1.0);
-        if (result.j_lower > up_sum.certified) {
+        if (cfg.compute_lower && result.j_lower > up_sum.certified + 1.0e-6) {
+            result.upper = std::move(up_sum);
+            mark_infeasible(result);
+            return result;
+        }
+        if (cfg.compute_lower && result.j_lower > up_sum.certified) {
             up_sum.certified = result.j_lower;
         }
         result.upper = std::move(up_sum);

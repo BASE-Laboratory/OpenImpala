@@ -204,6 +204,79 @@ def _build_parser() -> argparse.ArgumentParser:
         "--no-tortuosity", action="store_true", help="Skip directional tortuosity solves"
     )
 
+    # --- certify ---
+    p_cert = sub.add_parser(
+        "certify",
+        help="Compute rigorous greyscale transport bounds [J^-, J^+] over ||A theta - u||_inf <= eps",
+    )
+    p_cert.add_argument("image", help="Path to the 3-D greyscale image (.tif/.h5/.npy/.ome.zarr)")
+    p_cert.add_argument(
+        "--eps",
+        type=float,
+        default=0.05,
+        help="L_inf observation error budget ||A theta - u||_inf (default: 0.05)",
+    )
+    p_cert.add_argument("--direction", default="z", help="Flow direction (x/y/z, default: z)")
+    p_cert.add_argument(
+        "--refinement",
+        type=int,
+        default=1,
+        help="Fine-to-coarse subdivision factor k >= 1 (default: 1)",
+    )
+    p_cert.add_argument(
+        "--psf-sigma-fine",
+        type=float,
+        default=0.0,
+        help="Gaussian PSF standard deviation in fine voxels (default: 0.0)",
+    )
+    p_cert.add_argument(
+        "--psf-truncate",
+        type=float,
+        default=4.0,
+        help="Gaussian PSF kernel truncation in units of sigma (default: 4.0)",
+    )
+    p_cert.add_argument(
+        "--sigma-ratio",
+        type=float,
+        default=1.0e-3,
+        help="Contrast ratio s2 / s1 (0 => strictly insulating solid, default: 1e-3)",
+    )
+    p_cert.add_argument(
+        "--u-phase0",
+        type=float,
+        default=None,
+        help="Raw greyscale intensity anchor for non-conducting phase (theta = 0)",
+    )
+    p_cert.add_argument(
+        "--u-phase1",
+        type=float,
+        default=None,
+        help="Raw greyscale intensity anchor for conducting phase (theta = 1)",
+    )
+    p_cert.add_argument(
+        "--voxel-size",
+        nargs="+",
+        type=float,
+        default=None,
+        help="Voxel spacing: 1 value (isotropic) or 3 values (DZ DY DX)",
+    )
+    p_cert.add_argument(
+        "--solver",
+        default="mlmg",
+        help="Solver backend: mlmg, hypre, pcg, flexgmres, or pure (default: mlmg)",
+    )
+    p_cert.add_argument("--max-fista-iters", type=int, default=120)
+    p_cert.add_argument("--rtol", type=float, default=1.0e-2)
+    p_cert.add_argument("--check-every", type=int, default=20)
+    p_cert.add_argument("--inner-tol", type=float, default=1.0e-11)
+    p_cert.add_argument("--inner-maxiter", type=int, default=200)
+    p_cert.add_argument("--hdf5-dataset", default="/data")
+    p_cert.add_argument("--zarr-array-path", default=None)
+    p_cert.add_argument("--zarr-level", type=int, default=0)
+    p_cert.add_argument("--max-grid-size", type=_parse_max_grid_size, default="auto")
+    p_cert.add_argument("--output", default=None, help="Output JSON path (default: stdout)")
+    p_cert.add_argument("--verbose", type=int, default=0)
+
     return parser
 
 
@@ -228,6 +301,8 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_analyze(args)
         elif args.command == "generate-dataset":
             return _cmd_generate_dataset(args)
+        elif args.command == "certify":
+            return _cmd_certify(args)
 
     return 0
 
@@ -483,6 +558,60 @@ def _cmd_generate_dataset(args: argparse.Namespace) -> int:
     if _is_cli_io_rank(oi):
         print(json.dumps(summary, indent=2))
     return 0
+
+
+def _cmd_certify(args: argparse.Namespace) -> int:
+    import openimpala as oi
+
+    vz: Union[float, tuple[float, float, float], None] = None
+    if args.voxel_size is not None:
+        if len(args.voxel_size) == 1:
+            vz = float(args.voxel_size[0])
+        elif len(args.voxel_size) == 3:
+            vz = (float(args.voxel_size[0]), float(args.voxel_size[1]), float(args.voxel_size[2]))
+        else:
+            raise SystemExit(
+                f"Error: --voxel-size expects 1 value (isotropic) or 3 values (DZ DY DX), got {len(args.voxel_size)}"
+            )
+
+    res = oi.certify_bounds(
+        args.image,
+        eps=float(args.eps),
+        direction=args.direction,
+        voxel_size=vz,
+        refinement=int(args.refinement),
+        psf_sigma_fine=float(args.psf_sigma_fine),
+        psf_truncate=float(args.psf_truncate),
+        sigma_ratio=float(args.sigma_ratio),
+        u_phase0=args.u_phase0,
+        u_phase1=args.u_phase1,
+        max_fista_iters=int(args.max_fista_iters),
+        rtol=float(args.rtol),
+        check_every=int(args.check_every),
+        inner_tol=float(args.inner_tol),
+        inner_maxiter=int(args.inner_maxiter),
+        solver=args.solver,
+        max_grid_size=args.max_grid_size,
+        hdf5_dataset=args.hdf5_dataset,
+        zarr_array_path=args.zarr_array_path,
+        zarr_level=int(args.zarr_level),
+        verbose=int(args.verbose),
+    )
+
+    payload = {
+        "input_file": str(args.image),
+        "direction": res.direction,
+        "certified_bounds": res.to_dict(),
+    }
+    if _is_cli_io_rank(oi):
+        output = json.dumps(payload, indent=2)
+        if args.output:
+            with open(args.output, "w") as f:
+                f.write(output + "\n")
+            print(f"Results written to {args.output}")
+        else:
+            print(output)
+    return 0 if res.feasible else 2
 
 
 if __name__ == "__main__":

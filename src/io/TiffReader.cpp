@@ -499,15 +499,26 @@ void TiffReader::readDistributedIntoFab(amrex::iMultiFab& dest_mf, int value_if_
                     }
                     current_tif_ptr = thread_local_tif_handle.get();
                 } else { // Stack file
-                    thread_local_tif_handle =
-                        TiffPtr(TIFFOpen(m_filename.c_str(), "r"), TiffCloser());
                     if (!thread_local_tif_handle) {
-                        amrex::Abort("[TiffReader] Stack: Failed to open: " + m_filename +
-                                     " in thread.");
+                        thread_local_tif_handle =
+                            TiffPtr(TIFFOpen(m_filename.c_str(), "r"), TiffCloser());
+                        if (!thread_local_tif_handle) {
+                            amrex::Abort("[TiffReader] Stack: Failed to open: " + m_filename +
+                                         " in thread.");
+                        }
                     }
                     current_tif_ptr = thread_local_tif_handle.get();
-                    if (TIFFCurrentDirectory(current_tif_ptr) != static_cast<tdir_t>(k_loop_idx)) {
-                        if (!TIFFSetDirectory(current_tif_ptr, static_cast<tdir_t>(k_loop_idx))) {
+                    const tdir_t target_dir = static_cast<tdir_t>(k_loop_idx);
+                    const tdir_t cur_dir = TIFFCurrentDirectory(current_tif_ptr);
+                    if (cur_dir != target_dir) {
+                        bool dir_ok = false;
+                        if (cur_dir + 1 == target_dir) {
+                            dir_ok = (TIFFReadDirectory(current_tif_ptr) != 0);
+                        }
+                        if (!dir_ok) {
+                            dir_ok = (TIFFSetDirectory(current_tif_ptr, target_dir) != 0);
+                        }
+                        if (!dir_ok) {
                             amrex::Abort("[TiffReader] Stack: Failed to set dir " +
                                          std::to_string(k_loop_idx));
                         }
@@ -810,14 +821,25 @@ void TiffReader::readGreyscale(amrex::MultiFab& dest_mf, double u_phase0, double
                     }
                     current_tif_ptr = thread_local_tif_handle.get();
                 } else {
-                    thread_local_tif_handle =
-                        TiffPtr(TIFFOpen(m_filename.c_str(), "r"), TiffCloser());
                     if (!thread_local_tif_handle) {
-                        amrex::Abort("[TiffReader] Stack: Failed to open: " + m_filename);
+                        thread_local_tif_handle =
+                            TiffPtr(TIFFOpen(m_filename.c_str(), "r"), TiffCloser());
+                        if (!thread_local_tif_handle) {
+                            amrex::Abort("[TiffReader] Stack: Failed to open: " + m_filename);
+                        }
                     }
                     current_tif_ptr = thread_local_tif_handle.get();
-                    if (TIFFCurrentDirectory(current_tif_ptr) != static_cast<tdir_t>(k_loop_idx)) {
-                        if (!TIFFSetDirectory(current_tif_ptr, static_cast<tdir_t>(k_loop_idx))) {
+                    const tdir_t target_dir = static_cast<tdir_t>(k_loop_idx);
+                    const tdir_t cur_dir = TIFFCurrentDirectory(current_tif_ptr);
+                    if (cur_dir != target_dir) {
+                        bool dir_ok = false;
+                        if (cur_dir + 1 == target_dir) {
+                            dir_ok = (TIFFReadDirectory(current_tif_ptr) != 0);
+                        }
+                        if (!dir_ok) {
+                            dir_ok = (TIFFSetDirectory(current_tif_ptr, target_dir) != 0);
+                        }
+                        if (!dir_ok) {
                             amrex::Abort("[TiffReader] Stack: Failed to set dir " +
                                          std::to_string(k_loop_idx));
                         }

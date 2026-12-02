@@ -14,7 +14,9 @@
 #include <AMReX_Print.H>
 
 #include <algorithm>
+#include <cmath>
 #include <stdexcept>
+#include <tiff.h>
 
 namespace OpenImpala {
 
@@ -161,10 +163,24 @@ GreyscaleImageData loadGreyscaleImage(const std::filesystem::path& filepath,
         throw std::runtime_error("File has no extension: " + filepath.string());
     }
 
+    double default_scale = 1.0;
     if (ext == ".tif" || ext == ".tiff") {
         TiffReader reader(filepath.string());
         if (!reader.isRead()) {
             throw std::runtime_error("TiffReader failed to read metadata.");
+        }
+        if (reader.sampleFormat() == SAMPLEFORMAT_UINT) {
+            if (reader.bitsPerSample() == 8) {
+                default_scale = 255.0;
+            } else if (reader.bitsPerSample() == 16) {
+                default_scale = 65535.0;
+            }
+        } else if (reader.sampleFormat() == SAMPLEFORMAT_INT) {
+            if (reader.bitsPerSample() == 8) {
+                default_scale = 127.0;
+            } else if (reader.bitsPerSample() == 16) {
+                default_scale = 32767.0;
+            }
         }
         result.domain_box = reader.box();
         result.ba.define(result.domain_box);
@@ -176,6 +192,16 @@ GreyscaleImageData loadGreyscaleImage(const std::filesystem::path& filepath,
         HDF5Reader reader(filepath.string(), hdf5_dataset);
         if (!reader.isRead()) {
             throw std::runtime_error("HDF5Reader failed to read metadata.");
+        }
+        const H5::DataType nt = reader.getNativeDataType();
+        if (nt == H5::PredType::NATIVE_UINT8) {
+            default_scale = 255.0;
+        } else if (nt == H5::PredType::NATIVE_INT8) {
+            default_scale = 127.0;
+        } else if (nt == H5::PredType::NATIVE_UINT16) {
+            default_scale = 65535.0;
+        } else if (nt == H5::PredType::NATIVE_INT16) {
+            default_scale = 32767.0;
         }
         result.domain_box = reader.box();
         result.ba.define(result.domain_box);
@@ -209,6 +235,15 @@ GreyscaleImageData loadGreyscaleImage(const std::filesystem::path& filepath,
         if (raw_dt == RawDataType::UNKNOWN) {
             throw std::runtime_error("Unsupported raw.datatype: '" + raw_dtype_str + "'.");
         }
+        if (raw_dt == RawDataType::UINT8) {
+            default_scale = 255.0;
+        } else if (raw_dt == RawDataType::INT8) {
+            default_scale = 127.0;
+        } else if (raw_dt == RawDataType::UINT16_LE || raw_dt == RawDataType::UINT16_BE) {
+            default_scale = 65535.0;
+        } else if (raw_dt == RawDataType::INT16_LE || raw_dt == RawDataType::INT16_BE) {
+            default_scale = 32767.0;
+        }
         RawReader reader(filepath.string(), raw_w, raw_h, raw_d, raw_dt);
         result.domain_box = reader.box();
         result.ba.define(result.domain_box);
@@ -220,6 +255,11 @@ GreyscaleImageData loadGreyscaleImage(const std::filesystem::path& filepath,
         throw std::runtime_error("Unsupported greyscale file extension: " + ext +
                                  ". Supported: .tif, .tiff, .h5, .hdf5, .raw");
     }
+
+    const bool explicit_anchors = (std::abs(u_phase1 - u_phase0) > 0.0);
+    result.raw_base = explicit_anchors ? static_cast<double>(u_phase0) : 0.0;
+    result.raw_inv_span =
+        explicit_anchors ? (1.0 / static_cast<double>(u_phase1 - u_phase0)) : (1.0 / default_scale);
 
     amrex::RealBox rb({AMREX_D_DECL(0.0, 0.0, 0.0)},
                       {AMREX_D_DECL(amrex::Real(result.domain_box.length(0)),

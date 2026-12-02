@@ -177,4 +177,247 @@ def test_certify_bounds_encloses_synthetic_twins_and_matches_backends(tmp_path: 
         max_fista_iters=40,
         check_every=20,
     )
+    assert res_tif.feasible is True
     assert res_tif.j_lower <= j_true_c <= res_tif.j_upper
+
+
+def test_infeasible_eps_flags_infeasible_instead_of_clamping() -> None:
+    """Inconsistent (u, eps) under Gaussian PSF reports feasible=False and null JSON bounds."""
+    idx = np.indices((8, 8, 8)).sum(axis=0)
+    u_checker = (idx % 2 == 0).astype(np.float64)
+
+    for solver_name in ("mlmg", "pure"):
+        res = oi.certify_bounds(
+            u_checker,
+            eps=0.002,
+            direction="z",
+            refinement=1,
+            psf_sigma_fine=1.5,
+            sigma_ratio=0.01,
+            solver=solver_name,
+            max_fista_iters=20,
+        )
+        assert res.feasible is False
+        assert res.feasibility_violation > 0.05
+        assert np.isnan(res.j_lower)
+        assert np.isnan(res.j_upper)
+        payload = res.to_dict()
+        assert payload["feasible"] is False
+        assert payload["J_lower"] is None
+        assert payload["J_upper"] is None
+        assert payload["phi_bounds"] == [None, None]
+        assert payload["tortuosity_interval"] == [None, None]
+
+
+def test_anisotropic_voxel_size_and_volume_protocol_parity() -> None:
+    """Anisotropic voxel_size=(dz, dy, dx) matches FD gradients, C++ vs pure, and VolumeProtocol."""
+    rng = np.random.default_rng(2026)
+    shape = (8, 9, 10)
+    vz = (0.5, 2.0, 1.25)
+    theta = rng.uniform(0.1, 0.9, size=shape)
+    delta = rng.normal(size=shape)
+
+    # 1. Finite-difference gradient check on anisotropic Grid3D / EdgeNet
+    grid = py_cert.Grid3D(shape, spacing=vz)
+    net = py_cert.EdgeNet(grid)
+    h = 1e-6
+    for fn in (py_cert.lower_obj, py_cert.upper_obj):
+        val0, g0, _ = fn(net, theta.ravel(), 1.0, 0.03, tol=1e-13)
+        vp, _, _ = fn(net, (theta + h * delta).ravel(), 1.0, 0.03, tol=1e-13)
+        vm, _, _ = fn(net, (theta - h * delta).ravel(), 1.0, 0.03, tol=1e-13)
+        fd = (vp - vm) / (2.0 * h)
+        an = float(g0 @ delta.ravel())
+        assert abs(fd - an) / max(1.0, abs(an)) < 1e-6
+
+        if not oi.Session._pure_python:
+            ep_name = "lower" if fn is py_cert.lower_obj else "upper"
+            cpp_ev = oi._core.eval_variational_endpoint(
+                theta,
+                endpoint=ep_name,
+                dir=oi._core.Direction.Z,
+                s1=1.0,
+                s2=0.03,
+                inner_tol=1e-13,
+                inner_maxiter=400,
+                use_hypre=False,
+                max_grid_size=8,
+                voxel_size_zyx=vz,
+            )
+            assert abs(cpp_ev["objective"] - val0) / abs(val0) < 1e-10
+            np.testing.assert_allclose(
+                cpp_ev["grad"], g0.reshape(shape), rtol=1e-9, atol=1e-11
+            )
+
+    # 2. Anisotropic certify_bounds parity across directions + VolumeProtocol calibration
+    chi = np.zeros((8, 8, 8), dtype=np.float64)
+    chi[:4, :4, :] = 1.0
+    chi[3:, 3:6, :] = 1.0  # bent channel sensitive to transverse dy/dz aspect ratio
+
+    class _CalibratedVol:
+        def __init__(self, arr: np.ndarray, sp: tuple[float, float, float] | None):
+            self.data = arr
+            self._sp = sp
+
+        def spacing_in(self, unit: str) -> tuple[float, float, float]:
+            if self._sp is None or unit != "m":
+                raise ValueError("uncalibrated voxel units")
+            return self._sp
+
+    with pytest.raises(oi.UnitCalibrationError):
+        oi.certify_bounds(_CalibratedVol(chi, None), eps=0.05, direction="y")
+
+    res_vol = oi.certify_bounds(
+        _CalibratedVol(chi, (0.5e-6, 2.0e-6, 1.0e-6)),
+        eps=0.05,
+        direction="y",
+        sigma_ratio=0.02,
+        max_fista_iters=45,
+        check_every=15,
+    )
+    res_pure = oi.certify_bounds(
+        chi,
+        eps=0.05,
+        direction="y",
+        voxel_size=(0.5e-6, 2.0e-6, 1.0e-6),
+        sigma_ratio=0.02,
+        solver="pure",
+        max_fista_iters=45,
+        check_every=15,
+    )
+    assert res_vol.feasible is True
+    assert abs(res_vol.j_lower - res_pure.j_lower) < 5e-3
+    assert abs(res_vol.j_upper - res_pure.j_upper) < 5e-3
+
+
+def test_sigma_ratio_zero_unconverged_and_dmp_slack_safety() -> None:
+    """sigma_ratio=0 returns 0.0 if inner solver fails to converge and encloses true binary J."""
+    n = 12
+    u = np.zeros((n, n, n), dtype=np.float64)
+    # Serpentine forced-conducting path along Z
+    u[:7, 2:4, 2:4] = 1.0
+    u[5:7, 2:9, 2:4] = 1.0
+    u[5:, 7:9, 2:4] = 1.0
+
+    true_res = oi.tortuosity(
+        u.astype(np.int32),
+        phase=1,
+        direction="z",
+        bc_inlet_outlet="DirichletHalfCellFace",
+    )
+    j_true = float(true_res.effective_diffusivity)
+
+    res_unconv = oi.certify_bounds(
+        u,
+        eps=0.05,
+        direction="z",
+        sigma_ratio=0.0,
+        inner_tol=1e-12,
+        inner_maxiter=1,
+        compute_upper=False,
+        solver="pure",
+    )
+    assert res_unconv.j_lower == 0.0
+
+    res_conv = oi.certify_bounds(
+        u,
+        eps=0.05,
+        direction="z",
+        sigma_ratio=0.0,
+        inner_tol=1e-12,
+        inner_maxiter=300,
+        compute_upper=False,
+    )
+    assert 0.0 < res_conv.j_lower <= j_true + 1e-9
+    assert res_conv.inexact_solver_slack[0] >= 0.0
+
+
+def test_diffusion_cli_greyscale_raw_threshold_and_phase0_alignment(tmp_path: Path) -> None:
+    """Diffusion CLI maps raw uint8 threshold_val=90 and aligns phase_id=0 with certified_bounds."""
+    import json
+    import shutil
+    import subprocess
+
+    tifffile = pytest.importorskip("tifffile")
+    diff_bin = Path("/tmp/oi-cmake-build/src/Diffusion")
+    if not diff_bin.exists():
+        found = shutil.which("Diffusion")
+        if found is None:
+            pytest.skip("Compiled Diffusion CLI binary not present")
+        diff_bin = Path(found)
+
+    # Dark conducting pore channel (raw = 10 <= 90 -> phase 0) inside bright solid (raw = 240 -> phase 1)
+    vol_u8 = np.full((8, 8, 8), 240, dtype=np.uint8)
+    vol_u8[:, 2:6, 2:6] = 10
+    tif_path = tmp_path / "dark_pore_u8.tif"
+    tifffile.imwrite(tif_path, vol_u8)
+    out_dir = tmp_path / "results_cli"
+
+    cmd = [
+        str(diff_bin),
+        f"data_path={tmp_path}",
+        "filename=dark_pore_u8.tif",
+        f"results_path={out_dir}",
+        "calculation_method=flow_through",
+        "direction=Z",
+        "solver_type=MLMG",
+        "phase_id=0",
+        "threshold_val=90",
+        "tortuosity.bc_inlet_outlet=half_cell_face",
+        "cert.enable=1",
+        "cert.eps=0.06",
+        "cert.sigma_ratio=0.0",
+        "cert.max_fista_iters=35",
+        "cert.check_every=35",
+        "verbose=0",
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr + "\n" + proc.stdout
+
+    jdata = json.loads((out_dir / "results.json").read_text())
+    z_res = jdata["openimpala"]["results"]["Z"]
+    seg_deff = float(z_res["segmented_point_estimate"]["Deff_ratio"])
+    cb = z_res["certified_bounds"]
+    assert cb["feasible"] is True
+    assert seg_deff == pytest.approx(0.25, abs=1e-6)
+    assert 0.20 < float(cb["J_lower"]) <= seg_deff + 1e-6
+    assert seg_deff <= float(cb["J_upper"]) + 1e-6
+
+
+def test_python_cli_certify_subcommand(tmp_path: Path) -> None:
+    """openimpala certify CLI subcommand writes valid JSON certified_bounds output."""
+    import json
+    from openimpala.cli import main as cli_main
+
+    vol = np.zeros((8, 8, 8), dtype=np.float64)
+    vol[:, 2:6, 2:6] = 1.0
+    npy_path = tmp_path / "chan.npy"
+    out_json = tmp_path / "cert_out.json"
+    np.save(npy_path, vol)
+
+    rc = cli_main(
+        [
+            "certify",
+            str(npy_path),
+            "--eps",
+            "0.05",
+            "--direction",
+            "z",
+            "--sigma-ratio",
+            "0.0",
+            "--max-fista-iters",
+            "25",
+            "--check-every",
+            "25",
+            "--output",
+            str(out_json),
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(out_json.read_text())
+    cb = payload["certified_bounds"]
+    assert payload["direction"] == "Z"
+    assert cb["feasible"] is True
+    assert 0.20 < float(cb["J_lower"]) <= 0.25 + 1e-6
+    assert 0.25 <= float(cb["J_upper"]) + 1e-6
+
+
