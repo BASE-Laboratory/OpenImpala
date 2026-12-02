@@ -35,7 +35,23 @@ The C++ API reference is generated from Doxygen comments in `src/` via
    :members:
    :outline:
 
+.. doxygenclass:: OpenImpala::EffectiveDiffusivityMLMG
+   :members:
+   :outline:
+
 .. doxygenclass:: OpenImpala::EffectiveDiffusivityHypre
+   :members:
+   :outline:
+
+.. doxygenclass:: OpenImpala::ElectrodeTortuosity
+   :members:
+   :outline:
+
+.. doxygenclass:: OpenImpala::CertifiedBoundsSolver
+   :members:
+   :outline:
+
+.. doxygenclass:: OpenImpala::VariationalNetworkObjective
    :members:
    :outline:
 

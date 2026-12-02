@@ -159,6 +159,25 @@ public:
         m_certified_bounds[dir] = cb;
     }
 
+    /// Summary payload for blocking-electrode / reaction-source tortuosity in a flow direction.
+    struct ElectrodeTortuosityJSONData {
+        std::string inlet = "lo";
+        Real tortuosity = 0.0;
+        Real deff_ratio = 0.0;
+        Real open_volume_fraction = 0.0;
+        Real through_volume_fraction = 0.0;
+        Real dead_end_volume_fraction = 0.0;
+        bool converged = false;
+        int iterations = 0;
+        Real residual_norm = 0.0;
+    };
+
+    /// Attach blocking-electrode tortuosity summary for a flow direction ("X", "Y", "Z").
+    void setDirectionElectrodeTortuosity(const std::string& dir,
+                                         const ElectrodeTortuosityJSONData& et) {
+        m_electrode_tortuosity[dir] = et;
+    }
+
     /// Set summary statistics of the local 3-D diffusive flux magnitude for a direction.
     void setDirectionFluxStats(const std::string& dir, Real mean_mag, Real max_mag, Real std_mag,
                                const std::vector<Real>& hist_edges = {},
@@ -331,6 +350,26 @@ public:
             }
         }
 
+        for (const auto& [dir, et] : m_electrode_tortuosity) {
+            auto& eobj = results[dir]["electrode_tortuosity"];
+            eobj["inlet"] = et.inlet;
+            eobj[m_physics.ratio_label] = std::isfinite(et.deff_ratio) ? et.deff_ratio : Real(0.0);
+            if (std::isfinite(et.tortuosity)) {
+                eobj["tortuosity"] = et.tortuosity;
+            } else {
+                eobj["tortuosity"] = nullptr;
+            }
+            eobj["open_volume_fraction"] = et.open_volume_fraction;
+            eobj["through_volume_fraction"] = et.through_volume_fraction;
+            eobj["dead_end_volume_fraction"] = et.dead_end_volume_fraction;
+            eobj["converged"] = et.converged;
+            eobj["iterations"] = et.iterations;
+            eobj["residual_norm"] = et.residual_norm;
+            if (m_physics.bulk_property != 1.0 && std::isfinite(et.deff_ratio)) {
+                eobj[m_physics.eff_property_label] = m_physics.effectiveProperty(et.deff_ratio);
+            }
+        }
+
         // D_eff tensor (from homogenization)
         if (m_has_deff_tensor) {
             auto& tensor_obj = oi["deff_tensor"];
@@ -381,7 +420,7 @@ public:
 
 private:
 #ifndef OPENIMPALA_VERSION_STRING
-#define OPENIMPALA_VERSION_STRING "5.3.1"
+#define OPENIMPALA_VERSION_STRING "5.4.0"
 #endif
     static constexpr const char* OPENIMPALA_VERSION = OPENIMPALA_VERSION_STRING;
 
@@ -417,6 +456,7 @@ private:
     std::map<std::string, Real> m_deff_ratios;
     std::map<std::string, DirectionFluxStats> m_flux_stats;
     std::map<std::string, CertifiedBoundsJSONData> m_certified_bounds;
+    std::map<std::string, ElectrodeTortuosityJSONData> m_electrode_tortuosity;
 
     // BPX electrode type (empty = no BPX fragment)
     std::string m_bpx_electrode;

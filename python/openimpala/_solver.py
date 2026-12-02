@@ -1114,3 +1114,208 @@ def rev_study(
                 )
 
     return records
+
+
+# ---------------------------------------------------------------------------
+# Blocking-electrode / reaction-source tortuosity (symmetric-cell EIS / TLM)
+# ---------------------------------------------------------------------------
+
+
+def solve_electrode_tortuosity(
+    data: np.ndarray,
+    phase: int = 0,
+    direction: int = 0,
+    inlet_is_lo: bool = True,
+    tol: float = 1e-9,
+    maxiter: int = 2000,
+    voxel_size: tuple[float, float, float] = (1.0, 1.0, 1.0),
+    phase_diffusivities: Optional[Mapping[int, float]] = None,
+    return_field: bool = True,
+) -> dict:
+    """Compute blocking-electrode / reaction-source tortuosity along NumPy axis *direction*.
+
+    Models symmetric-cell EIS / uniform volumetric reaction with half-cell Dirichlet
+    ``u = 0`` at the open separator face (index ``0`` when ``inlet_is_lo=True``, else
+    ``shape[direction] - 1``) and zero-flux Neumann on the blocking collector and lateral
+    faces, evaluated over the 6-connected cluster reachable from the separator face alone.
+    """
+    data = np.ascontiguousarray(data, dtype=np.int32)
+    if data.ndim != 3:
+        raise ValueError(f"Expected 3-D array, got shape {data.shape}")
+
+    dx = (float(voxel_size[0]), float(voxel_size[1]), float(voxel_size[2]))
+    if any(h <= 0.0 for h in dx):
+        raise ValueError(f"voxel_size components must all be > 0, got {dx}")
+
+    shape = data.shape  # (Nz, Ny, Nx)
+    n_tot = int(data.size)
+
+    if phase_diffusivities:
+        raw_diff = _build_phase_diff_field(data, phase_diffusivities)
+        conducting_mask = raw_diff > 0.0
+    else:
+        conducting_mask = data == int(phase)
+        raw_diff = conducting_mask.astype(np.float64)
+
+    total_vf = float(np.count_nonzero(conducting_mask)) / float(n_tot) if n_tot > 0 else 0.0
+
+    struct = ndimage.generate_binary_structure(3, 1)
+    labels, num_features = ndimage.label(conducting_mask, structure=struct)
+
+    if num_features == 0:
+        return {
+            "tortuosity": float("inf"),
+            "effective_diffusivity": 0.0,
+            "open_volume_fraction": 0.0,
+            "through_volume_fraction": 0.0,
+            "dead_end_volume_fraction": 0.0,
+            "total_volume_fraction": total_vf,
+            "solver_converged": True,
+            "iterations": 0,
+            "residual_norm": 0.0,
+            "solution_field": np.zeros(shape, dtype=np.float64) if return_field else None,
+            "backend": backend_name(),
+        }
+
+    sep_idx = 0 if inlet_is_lo else (shape[direction] - 1)
+    cc_idx = (shape[direction] - 1) if inlet_is_lo else 0
+
+    sep_slice = [slice(None)] * 3
+    sep_slice[direction] = sep_idx
+    cc_slice = [slice(None)] * 3
+    cc_slice[direction] = cc_idx
+
+    sep_labels = set(labels[tuple(sep_slice)].ravel()) - {0}
+    cc_labels = set(labels[tuple(cc_slice)].ravel()) - {0}
+    thru_labels = sep_labels & cc_labels
+
+    if not sep_labels:
+        return {
+            "tortuosity": float("inf"),
+            "effective_diffusivity": 0.0,
+            "open_volume_fraction": 0.0,
+            "through_volume_fraction": 0.0,
+            "dead_end_volume_fraction": 0.0,
+            "total_volume_fraction": total_vf,
+            "solver_converged": True,
+            "iterations": 0,
+            "residual_norm": 0.0,
+            "solution_field": np.zeros(shape, dtype=np.float64) if return_field else None,
+            "backend": backend_name(),
+        }
+
+    open_mask = np.isin(labels, list(sep_labels)).astype(np.int32)
+    open_cells = int(np.count_nonzero(open_mask))
+    open_vf = float(open_cells) / float(n_tot)
+    through_cells = int(np.count_nonzero(np.isin(labels, list(thru_labels)))) if thru_labels else 0
+    through_vf = float(through_cells) / float(n_tot)
+    dead_end_vf = max(0.0, open_vf - through_vf)
+
+    diff_coeff = np.where(open_mask == 1, raw_diff, 0.0)
+    d_scale = float(np.max(diff_coeff))
+    if d_scale <= 0.0:
+        d_scale = 1.0
+    diff_nd = (diff_coeff / d_scale).ravel()
+
+    h_dir = dx[direction]
+    dxinv2_nd = [(h_dir / dx[ax]) ** 2 for ax in range(3)]
+    n_dir = shape[direction]
+    src_nd = 1.0 / float(n_dir * n_dir)
+
+    mask_flat = open_mask.ravel()
+    indices = np.arange(n_tot)
+    i3d = np.unravel_index(indices, shape)
+    is_active = mask_flat == 1
+
+    rows = []
+    cols = []
+    vals = []
+    rhs = np.zeros(n_tot, dtype=np.float64)
+
+    inactive_idx = indices[~is_active]
+    if len(inactive_idx) > 0:
+        rows.append(inactive_idx)
+        cols.append(inactive_idx)
+        vals.append(np.full(len(inactive_idx), src_nd, dtype=np.float64))
+
+    active_idx = indices[is_active]
+    rhs[active_idx] = src_nd
+    d_center = diff_nd[active_idx]
+    diag = np.zeros_like(d_center, dtype=np.float64)
+
+    is_sep = i3d[direction][active_idx] == sep_idx
+    if np.any(is_sep):
+        diag[is_sep] += 2.0 * d_center[is_sep] * dxinv2_nd[direction]
+
+    strides = [shape[1] * shape[2], shape[2], 1]
+    for axis in range(3):
+        for delta, stride in ((-1, -strides[axis]), (+1, +strides[axis])):
+            nbr_idx = active_idx + stride
+            coord = i3d[axis][active_idx] + delta
+            in_bounds = (coord >= 0) & (coord < shape[axis])
+            valid_nbr = nbr_idx[in_bounds]
+            nbr_active = np.zeros(len(active_idx), dtype=bool)
+            nbr_active[in_bounds] = mask_flat[valid_nbr] == 1
+
+            coupled_idx = active_idx[nbr_active]
+            coupled_nbr = coupled_idx + stride
+            d_c = d_center[nbr_active]
+            d_n = diff_nd[coupled_nbr]
+            denom = d_c + d_n
+            d_face = np.where(denom > 0.0, 2.0 * d_c * d_n / denom, 0.0)
+            coeff = -d_face * dxinv2_nd[axis]
+
+            diag[nbr_active] -= coeff
+            rows.append(coupled_idx)
+            cols.append(coupled_nbr)
+            vals.append(coeff)
+
+    rows.append(active_idx)
+    cols.append(active_idx)
+    vals.append(diag)
+
+    A_sp = sp.coo_matrix(
+        (np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))),
+        shape=(n_tot, n_tot),
+    ).tocsr()
+
+    if n_tot <= 4096 and not _USE_CUPY:
+        solution = sp_linalg.spsolve(A_sp.tocsc(), rhs)
+        r_vec = A_sp @ solution - rhs
+        rhs_norm = float(np.linalg.norm(rhs))
+        residual_norm = float(np.linalg.norm(r_vec)) / rhs_norm if rhs_norm > 0.0 else 0.0
+        converged = residual_norm <= max(1e-6, 100.0 * tol)
+        iterations = 1
+    else:
+        x0 = np.zeros(n_tot, dtype=np.float64)
+        solution, converged, iterations, residual_norm = _solve_spd_cg(
+            A_sp, rhs, x0, tol=tol, maxiter=maxiter
+        )
+
+    mean_u = float(np.mean(solution[is_active]))
+    u_1d_disc = (1.0 / 3.0) + (1.0 / (6.0 * float(n_dir * n_dir)))
+    d_ref = float(max(phase_diffusivities.values())) if phase_diffusivities else 1.0
+    if d_ref <= 0.0:
+        d_ref = 1.0
+
+    if mean_u > 0.0 and np.isfinite(mean_u):
+        deff = d_scale * open_vf * (u_1d_disc / mean_u)
+        tau = (d_ref / d_scale) * (mean_u / u_1d_disc)
+    else:
+        deff = 0.0
+        tau = float("inf")
+
+    return {
+        "tortuosity": float(tau),
+        "effective_diffusivity": float(deff),
+        "open_volume_fraction": open_vf,
+        "through_volume_fraction": through_vf,
+        "dead_end_volume_fraction": dead_end_vf,
+        "total_volume_fraction": total_vf,
+        "solver_converged": bool(converged),
+        "iterations": int(iterations),
+        "residual_norm": float(residual_norm),
+        "solution_field": solution.reshape(shape).copy() if return_field else None,
+        "backend": backend_name(),
+    }
+

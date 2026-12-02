@@ -802,3 +802,130 @@ def solve_certified_bounds(
         out["theta_lower"] = theta_lo_arr
         out["theta_upper"] = theta_hi_arr
     return out
+
+
+def eval_sensitivity_pure(
+    theta_zyx: np.ndarray,
+    direction: int = 0,
+    d_high: float = 1.0,
+    d_low: float = 1.0e-3,
+    interpolation: str = "linear",
+    simp_power: float = 3.0,
+    inner_tol: float = 1.0e-11,
+    inner_maxiter: int = 400,
+    return_potential: bool = False,
+    voxel_size_zyx: tuple[float, float, float] = (1.0, 1.0, 1.0),
+) -> dict[str, Any]:
+    """Pure-Python exact discrete self-adjoint Fréchet sensitivity along NumPy axis *direction*."""
+    th_arr = np.asarray(theta_zyx, dtype=np.float64)
+    if th_arr.ndim != 3:
+        raise ValueError(f"Expected 3-D array (nz, ny, nx), got shape {th_arr.shape}")
+    if not (d_high > 0.0 and d_low > 0.0):
+        raise ValueError(f"d_high and d_low must be > 0, got d_high={d_high}, d_low={d_low}")
+    if simp_power < 1.0:
+        raise ValueError(f"simp_power must be >= 1.0, got {simp_power}")
+    if any(float(h) <= 0.0 for h in voxel_size_zyx):
+        raise ValueError(f"voxel_size_zyx entries must be > 0, got {voxel_size_zyx!r}")
+
+    interp_key = interpolation.strip().lower()
+    if interp_key in ("linear", "voigt"):
+        interp_key = "linear"
+    elif interp_key in ("harmonic", "reuss"):
+        interp_key = "harmonic"
+    elif interp_key != "simp":
+        raise ValueError(
+            f"interpolation must be 'linear', 'harmonic', or 'simp', got {interpolation!r}"
+        )
+
+    if direction != 0:
+        th_ord = np.ascontiguousarray(np.moveaxis(th_arr, direction, 0))
+        sp_arr = np.moveaxis(np.empty((1, 1, 1)), direction, 0)
+        del sp_arr
+        axes_perm = [direction] + [ax for ax in range(3) if ax != direction]
+        sp_ord = (
+            float(voxel_size_zyx[axes_perm[0]]),
+            float(voxel_size_zyx[axes_perm[1]]),
+            float(voxel_size_zyx[axes_perm[2]]),
+        )
+    else:
+        th_ord = np.ascontiguousarray(th_arr)
+        sp_ord = (
+            float(voxel_size_zyx[0]),
+            float(voxel_size_zyx[1]),
+            float(voxel_size_zyx[2]),
+        )
+
+    grid = Grid3D(th_ord.shape, spacing=sp_ord)
+    net = EdgeNet(grid, pcg_maxiter=inner_maxiter)
+
+    d_scale = max(float(d_high), float(d_low))
+    s1 = float(d_high) / d_scale
+    s0 = float(d_low) / d_scale
+
+    th_c = np.clip(th_ord.ravel(), 0.0, 1.0)
+    mean_theta = float(np.mean(th_c)) if th_c.size > 0 else 0.0
+
+    if interp_key == "linear":
+        dc = s0 + (s1 - s0) * th_c
+        ddc = np.full_like(th_c, s1 - s0)
+    elif interp_key == "harmonic":
+        rho = th_c / s1 + (1.0 - th_c) / s0
+        dc = 1.0 / rho
+        ddc = -(dc**2) * ((1.0 / s1) - (1.0 / s0))
+    else:
+        if simp_power == 1.0:
+            dc = s0 + (s1 - s0) * th_c
+            ddc = np.full_like(th_c, s1 - s0)
+        else:
+            pos = th_c > 0.0
+            th_pm1 = np.zeros_like(th_c)
+            th_pm1[pos] = np.power(th_c[pos], simp_power - 1.0)
+            dc = s0 + (s1 - s0) * (th_pm1 * th_c)
+            ddc = simp_power * (s1 - s0) * th_pm1
+
+    g0 = 2.0 * dc[net.i] * dc[net.j] / np.maximum(dc[net.i] + dc[net.j], 1e-300)
+    g_T = 2.0 * dc[net.T]
+    g_B = 2.0 * dc[net.B]
+
+    v, dv, j_tilde, res = net.solve(net.w * g0, g_T, g_B, tol=inner_tol)
+
+    q_edge2 = net.w * ((g0 * dv) ** 2)
+    q2 = np.bincount(net.i, q_edge2, net.n) + np.bincount(net.j, q_edge2, net.n)
+    q2 += np.bincount(net.T, (g_T * (1.0 - v[net.T])) ** 2, net.n)
+    q2 += np.bincount(net.B, (g_B * v[net.B]) ** 2, net.n)
+
+    deff_scale = d_scale / grid.J_uniform
+    g_deff_flat = deff_scale * (0.5 * q2 / (dc**2)) * ddc
+    deff = d_scale * (j_tilde / grid.J_uniform)
+    tau = float(d_high) * mean_theta / deff if deff > 0.0 else float("inf")
+
+    inv_nvox = 1.0 / float(net.n) if net.n > 0 else 0.0
+    if deff > 0.0:
+        g_tau_flat = (float(d_high) / deff) * (inv_nvox - (mean_theta / deff) * g_deff_flat)
+    else:
+        g_tau_flat = np.zeros_like(g_deff_flat)
+
+    g_deff_3d = g_deff_flat.reshape(th_ord.shape)
+    g_tau_3d = g_tau_flat.reshape(th_ord.shape)
+    if direction != 0:
+        g_deff_3d = np.ascontiguousarray(np.moveaxis(g_deff_3d, 0, direction))
+        g_tau_3d = np.ascontiguousarray(np.moveaxis(g_tau_3d, 0, direction))
+
+    out_dict: dict[str, Any] = {
+        "effective_diffusivity": float(deff),
+        "tortuosity": float(tau),
+        "mean_theta": mean_theta,
+        "dirichlet_energy": float(d_scale * j_tilde),
+        "rel_residual": float(res),
+        "iterations": 1,
+        "converged": float(res) <= max(1e-6, 100.0 * inner_tol),
+        "d_deff_d_theta": g_deff_3d,
+        "d_tau_d_theta": g_tau_3d,
+    }
+    if return_potential:
+        v_3d = v.reshape(th_ord.shape)
+        if direction != 0:
+            v_3d = np.ascontiguousarray(np.moveaxis(v_3d, 0, direction))
+        out_dict["potential_field"] = v_3d
+    return out_dict
+

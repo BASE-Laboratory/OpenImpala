@@ -311,6 +311,7 @@ def test_build_info_cuda_gpuless_login_node_reports_pure_python(monkeypatch):
                 "gpu_device_count": 0,
             }
 
+    monkeypatch.delenv("OPENIMPALA_BACKEND", raising=False)
     monkeypatch.setattr(facade_mod, "_is_pure_python", lambda: False)
     monkeypatch.setattr(facade_mod, "_has_core", lambda: True)
     monkeypatch.setattr(facade_mod, "_get_core", lambda: _FakeCudaCore)

@@ -13,6 +13,7 @@
 #include "DeffTensor.H"
 #include "EffectiveDiffusivityHypre.H"
 #include "EffectiveDiffusivityMLMG.H"
+#include "ElectrodeTortuosity.H"
 #include "FluxField.H"
 #include "MacroGeometry.H"
 #include "ParticleSizeDistribution.H"
@@ -592,11 +593,18 @@ void runFlowThrough(const amrex::Geometry& geom, const amrex::BoxArray& ba,
 
     amrex::Real vlo = -1.0;
     amrex::Real vhi = 1.0;
+    bool compute_electrode = false;
+    std::string electrode_inlet_str = "lo";
     {
         amrex::ParmParse pp_tort("tortuosity");
         pp_tort.query("vlo", vlo);
         pp_tort.query("vhi", vhi);
+        pp_tort.query("compute_electrode", compute_electrode);
+        pp_tort.query("inlet", electrode_inlet_str);
     }
+    std::string inlet_lower = electrode_inlet_str;
+    std::transform(inlet_lower.begin(), inlet_lower.end(), inlet_lower.begin(), ::tolower);
+    const bool electrode_inlet_is_lo = (inlet_lower != "hi" && inlet_lower != "high");
 
     bool calc_flux_stats = false;
     int flux_hist_bins = 16;
@@ -627,6 +635,7 @@ void runFlowThrough(const amrex::Geometry& geom, const amrex::BoxArray& ba,
     std::map<std::string, amrex::Real> deff_ratio_results;
     std::map<std::string, OpenImpala::FluxStats> dir_flux_stats;
     std::map<std::string, OpenImpala::ResultsJSON::CertifiedBoundsJSONData> dir_cert_bounds;
+    std::map<std::string, OpenImpala::ResultsJSON::ElectrodeTortuosityJSONData> dir_electrode_tort;
     std::string direction_str;
     {
         amrex::ParmParse pp;
@@ -850,6 +859,43 @@ void runFlowThrough(const amrex::Geometry& geom, const amrex::BoxArray& ba,
                 }
             }
         }
+
+        if (compute_electrode) {
+            if (verbose >= 1 && amrex::ParallelDescriptor::IOProcessor()) {
+                amrex::Print() << "  Computing Blocking-Electrode Tortuosity (" << dir_char
+                               << ", separator=" << (electrode_inlet_is_lo ? "lo" : "hi")
+                               << ")...\n";
+            }
+            OpenImpala::ElectrodeTortuosity et_solver(
+                geom_tort, ba, dm, mf_phase, volume_fraction, phase_id, dir, electrode_inlet_is_lo,
+                results_path.string(), verbose, write_plotfiles);
+            const amrex::Real tau_et = et_solver.value();
+            const amrex::Real open_vf = et_solver.openVolumeFraction();
+            const amrex::Real deff_ratio_et =
+                (tau_et > 0.0 && std::isfinite(tau_et)) ? (open_vf / tau_et) : 0.0;
+
+            OpenImpala::ResultsJSON::ElectrodeTortuosityJSONData et_j;
+            et_j.inlet = electrode_inlet_is_lo ? "lo" : "hi";
+            et_j.tortuosity = tau_et;
+            et_j.deff_ratio = deff_ratio_et;
+            et_j.open_volume_fraction = open_vf;
+            et_j.through_volume_fraction = et_solver.throughVolumeFraction();
+            et_j.dead_end_volume_fraction = et_solver.deadEndVolumeFraction();
+            et_j.converged = et_solver.getSolverConverged();
+            et_j.iterations = et_solver.getSolverIterations();
+            et_j.residual_norm = et_solver.getSolverResidual();
+            dir_electrode_tort[dir_char] = et_j;
+
+            if (!et_j.converged) {
+                all_converged = false;
+            }
+            if (amrex::ParallelDescriptor::IOProcessor()) {
+                amrex::Print() << "  >>> Blocking-Electrode Tortuosity (" << dir_char << ", "
+                               << et_j.inlet << "): " << std::fixed << std::setprecision(8)
+                               << tau_et << " (open_vf=" << open_vf
+                               << ", dead_end_vf=" << et_j.dead_end_volume_fraction << ") <<<\n";
+            }
+        }
     }
 
     OpenImpala::ResultsJSON json_writer;
@@ -870,6 +916,9 @@ void runFlowThrough(const amrex::Geometry& geom, const amrex::BoxArray& ba,
     }
     for (const auto& [dir_k, cb_j] : dir_cert_bounds) {
         json_writer.setDirectionCertifiedBounds(dir_k, cb_j);
+    }
+    for (const auto& [dir_k, et_j] : dir_electrode_tort) {
+        json_writer.setDirectionElectrodeTortuosity(dir_k, et_j);
     }
     if (!bpx_electrode.empty()) {
         json_writer.setBPXElectrode(bpx_electrode);
@@ -899,6 +948,10 @@ void runFlowThrough(const amrex::Geometry& geom, const amrex::BoxArray& ba,
             for (const auto& [dir_k, cb_j] : dir_cert_bounds) {
                 outfile << "CertifiedBounds_" << dir_k << ": [" << std::fixed
                         << std::setprecision(9) << cb_j.j_lower << ", " << cb_j.j_upper << "]\n";
+            }
+            for (const auto& [dir_k, et_j] : dir_electrode_tort) {
+                outfile << "ElectrodeTortuosity_" << dir_k << " (" << et_j.inlet
+                        << "): " << std::fixed << std::setprecision(9) << et_j.tortuosity << "\n";
             }
             outfile.close();
         } else {

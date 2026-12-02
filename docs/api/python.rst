@@ -19,7 +19,21 @@ Transport & Phase Analysis
 
 .. autofunction:: openimpala.facade.tortuosity_all
 
+.. autofunction:: openimpala.facade.electrode_tortuosity
+
+.. autofunction:: openimpala.facade.electrode_tortuosity_all
+
 .. autofunction:: openimpala.facade.effective_diffusivity
+
+.. autofunction:: openimpala.facade.certify_bounds
+
+.. autofunction:: openimpala.facade.tortuosity_gradient
+
+Differentiable PyTorch Bridge (``openimpala.autograd``)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. automodule:: openimpala.autograd
+   :members: torch_effective_diffusivity, torch_tortuosity
 
 
 Microstructural Characterisation
@@ -81,7 +95,7 @@ Synthetic Microstructures & ML Datasets (``openimpala.synthetic``)
 Result Dataclasses
 ------------------
 
-All result objects are frozen Python dataclasses that render structured HTML
+All result objects are Python dataclasses that render structured HTML
 summary tables automatically in Jupyter notebooks and MyST-NB documentation.
 
 .. autoclass:: openimpala.facade.VolumeFractionResult
@@ -93,7 +107,16 @@ summary tables automatically in Jupyter notebooks and MyST-NB documentation.
 .. autoclass:: openimpala.facade.TortuosityResult
    :members:
 
+.. autoclass:: openimpala.facade.ElectrodeTortuosityResult
+   :members:
+
 .. autoclass:: openimpala.facade.EffectiveDiffusivityResult
+   :members:
+
+.. autoclass:: openimpala.facade.CertifiedBoundsResult
+   :members:
+
+.. autoclass:: openimpala.facade.TortuositySensitivityResult
    :members:
 
 .. autoclass:: openimpala.facade.SpecificSurfaceAreaResult

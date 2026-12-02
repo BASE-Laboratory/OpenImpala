@@ -1241,6 +1241,175 @@ VariationalEval VariationalNetworkObjective::evalUpper(const amrex::MultiFab& mf
     return out;
 }
 
+SensitivityEval VariationalNetworkObjective::evalSensitivity(
+    const amrex::MultiFab& mf_theta, amrex::Real d_high, amrex::Real d_low,
+    SensitivityInterpolation interp, amrex::Real simp_power, amrex::MultiFab& mf_d_deff,
+    amrex::MultiFab& mf_d_tau, amrex::MultiFab* mf_potential_out) {
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(
+        d_high > 0.0 && d_low > 0.0,
+        "VariationalNetworkObjective::evalSensitivity requires d_high, d_low > 0");
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(
+        simp_power >= 1.0,
+        "VariationalNetworkObjective::evalSensitivity requires simp_power >= 1.0");
+
+    // Non-dimensionalise conductivities by max(d_high, d_low) so both MLMG and HYPRE
+    // operate on O(1) stencil entries even for physical SI diffusivities (~1e-10 m^2/s).
+    const amrex::Real d_scale = std::max(d_high, d_low);
+    const amrex::Real s1 = d_high / d_scale;
+    const amrex::Real s0 = d_low / d_scale;
+    const int interp_code = static_cast<int>(interp);
+
+    amrex::MultiFab mf_dc_deriv(m_ba, m_dm, 1, 0);
+    amrex::ReduceOps<amrex::ReduceOpSum> th_op;
+    amrex::ReduceData<amrex::Real> th_data(th_op);
+    using Tuple1 = amrex::GpuTuple<amrex::Real>;
+
+    for (amrex::MFIter mfi(m_mf_dc, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+        const amrex::Box& bx = mfi.tilebox();
+        const auto dca = m_mf_dc.array(mfi);
+        const auto dda = mf_dc_deriv.array(mfi);
+        const auto tha = mf_theta.const_array(mfi);
+        th_op.eval(bx, th_data, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+            const amrex::Real th = std::clamp<amrex::Real>(tha(i, j, k, 0), 0.0, 1.0);
+            amrex::Real dc_val = s0 + (s1 - s0) * th;
+            amrex::Real ddc_val = s1 - s0;
+            if (interp_code == static_cast<int>(SensitivityInterpolation::Harmonic)) {
+                const amrex::Real rho = th / s1 + (1.0 - th) / s0;
+                dc_val = 1.0 / rho;
+                ddc_val = -dc_val * dc_val * ((1.0 / s1) - (1.0 / s0));
+            } else if (interp_code == static_cast<int>(SensitivityInterpolation::SIMP)) {
+                if (simp_power == 1.0) {
+                    dc_val = s0 + (s1 - s0) * th;
+                    ddc_val = s1 - s0;
+                } else if (th <= 0.0) {
+                    dc_val = s0;
+                    ddc_val = 0.0;
+                } else {
+                    const amrex::Real th_pm1 = std::pow(th, simp_power - 1.0);
+                    dc_val = s0 + (s1 - s0) * (th_pm1 * th);
+                    ddc_val = simp_power * (s1 - s0) * th_pm1;
+                }
+            }
+            dca(i, j, k, 0) = dc_val;
+            dda(i, j, k, 0) = ddc_val;
+            return Tuple1{th};
+        });
+    }
+    amrex::Real sum_theta = amrex::get<0>(th_data.value());
+    amrex::ParallelDescriptor::ReduceRealSum(sum_theta);
+    m_mf_dc.FillBoundary(m_geom_unit.periodicity());
+
+    const amrex::MultiFab& mf_v = solveWithConductivity(!m_has_solved);
+    if (mf_potential_out != nullptr) {
+        amrex::Copy(*mf_potential_out, mf_v, 0, 0, 1, 0);
+    }
+
+    const amrex::Box dom = m_geom_unit.Domain();
+    const amrex::Real n_vox = static_cast<amrex::Real>(dom.numPts());
+    const amrex::Real mean_theta = (n_vox > 0.0) ? (sum_theta / n_vox) : 0.0;
+    const int idir = static_cast<int>(m_dir);
+    const int dom_lo_dir = dom.smallEnd(idir);
+    const int dom_hi_dir = dom.bigEnd(idir);
+    const amrex::Real deff_scale = d_scale / m_j_uniform;
+    const auto w_ax = m_axis_weight;
+
+    amrex::ReduceOps<amrex::ReduceOpSum, amrex::ReduceOpSum, amrex::ReduceOpSum> rop;
+    amrex::ReduceData<amrex::Real, amrex::Real, amrex::Real> rdata(rop);
+    using Tuple3 = amrex::GpuTuple<amrex::Real, amrex::Real, amrex::Real>;
+
+    for (amrex::MFIter mfi(m_mf_dc, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+        const amrex::Box& bx = mfi.tilebox();
+        const auto dca = m_mf_dc.const_array(mfi);
+        const auto dda = mf_dc_deriv.const_array(mfi);
+        const auto va = mf_v.const_array(mfi);
+        const auto g_deff = mf_d_deff.array(mfi);
+
+        rop.eval(bx, rdata, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+            const amrex::IntVect iv(i, j, k);
+            const amrex::Real dp = dca(i, j, k, 0);
+            const amrex::Real vp = va(i, j, k, 0);
+            amrex::Real j_loc = 0.0;
+            amrex::Real rv = 0.0;
+            amrex::Real rhs_p = 0.0;
+            amrex::Real q2 = 0.0;
+
+            const int offsets[6][3] = {{-1, 0, 0}, {1, 0, 0},  {0, -1, 0},
+                                       {0, 1, 0},  {0, 0, -1}, {0, 0, 1}};
+            for (int nb = 0; nb < 6; ++nb) {
+                const int ni = i + offsets[nb][0];
+                const int nj = j + offsets[nb][1];
+                const int nk = k + offsets[nb][2];
+                if (dom.contains(amrex::IntVect(ni, nj, nk))) {
+                    const amrex::Real dq = dca(ni, nj, nk, 0);
+                    const amrex::Real g0 = (dp + dq > 0.0) ? (2.0 * dp * dq / (dp + dq)) : 0.0;
+                    const amrex::Real w_nb = w_ax[nb / 2];
+                    const amrex::Real g = w_nb * g0;
+                    const amrex::Real dv = vp - va(ni, nj, nk, 0);
+                    const amrex::Real flux = g * dv;
+                    const amrex::Real g0_dv = g0 * dv;
+                    j_loc += 0.5 * flux * dv;
+                    rv += flux;
+                    q2 += w_nb * g0_dv * g0_dv;
+                }
+            }
+
+            if (iv[idir] == dom_lo_dir) {
+                const amrex::Real gT = 2.0 * dp;
+                const amrex::Real dvT = 1.0 - vp;
+                const amrex::Real qT = gT * dvT;
+                j_loc += gT * dvT * dvT;
+                rv += gT * (vp - 1.0);
+                rhs_p += gT;
+                q2 += qT * qT;
+            }
+            if (iv[idir] == dom_hi_dir) {
+                const amrex::Real gB = 2.0 * dp;
+                const amrex::Real qB = gB * vp;
+                j_loc += gB * vp * vp;
+                rv += qB;
+                q2 += qB * qB;
+            }
+
+            g_deff(i, j, k, 0) = deff_scale * (0.5 * q2 / (dp * dp)) * dda(i, j, k, 0);
+            return Tuple3{j_loc, rv * rv, rhs_p * rhs_p};
+        });
+    }
+
+    auto tup = rdata.value();
+    amrex::Real sums[3] = {amrex::get<0>(tup), amrex::get<1>(tup), amrex::get<2>(tup)};
+    amrex::ParallelDescriptor::ReduceRealSum(sums, 3);
+
+    const amrex::Real j_tilde = sums[0];
+    const amrex::Real deff = d_scale * (j_tilde / m_j_uniform);
+    const amrex::Real tau =
+        (deff > 0.0) ? (d_high * mean_theta / deff) : std::numeric_limits<amrex::Real>::infinity();
+
+    const amrex::Real inv_nvox = (n_vox > 0.0) ? (1.0 / n_vox) : 0.0;
+    const amrex::Real tau_pref = (deff > 0.0) ? (d_high / deff) : 0.0;
+    const amrex::Real ratio_th_deff = (deff > 0.0) ? (mean_theta / deff) : 0.0;
+
+    for (amrex::MFIter mfi(mf_d_tau, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+        const amrex::Box& bx = mfi.tilebox();
+        const auto g_deff = mf_d_deff.const_array(mfi);
+        const auto g_tau = mf_d_tau.array(mfi);
+        amrex::ParallelFor(bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+            g_tau(i, j, k, 0) = tau_pref * (inv_nvox - ratio_th_deff * g_deff(i, j, k, 0));
+        });
+    }
+
+    SensitivityEval out;
+    out.effective_diffusivity = deff;
+    out.tortuosity = tau;
+    out.mean_theta = mean_theta;
+    out.dirichlet_energy = d_scale * j_tilde;
+    out.rel_residual = (sums[2] > 0.0) ? std::sqrt(sums[1] / sums[2]) : 0.0;
+    out.solver_iterations =
+        m_use_hypre ? m_hypre->getSolverIterations() : m_mlmg->getSolverIterations();
+    out.solver_converged =
+        m_use_hypre ? m_hypre->getSolverConverged() : m_mlmg->getSolverConverged();
+    return out;
+}
+
 // ===========================================================================
 // SeparableBlurBinOperator
 // ===========================================================================

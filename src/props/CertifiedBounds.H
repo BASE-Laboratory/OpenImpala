@@ -40,6 +40,25 @@ struct VariationalEval {
     bool solver_converged = false;      ///< Inner linear solver convergence flag
 };
 
+/** @brief Cellwise phase-interpolation law D_p(theta_p) for differentiable transport sensitivity.
+ */
+enum class SensitivityInterpolation {
+    Linear = 0,   ///< Voigt / arithmetic: D(theta) = d_low + (d_high - d_low) * theta
+    Harmonic = 1, ///< Reuss / harmonic:   D(theta) = 1 / (theta / d_high + (1 - theta) / d_low)
+    SIMP = 2      ///< SIMP penalisation:  D(theta) = d_low + (d_high - d_low) * theta^p
+};
+
+/** @brief Result of exact discrete self-adjoint Fréchet sensitivity evaluation. */
+struct SensitivityEval {
+    amrex::Real effective_diffusivity = 0.0; ///< Effective diffusivity D_eff(theta)
+    amrex::Real tortuosity = 0.0;            ///< Tortuosity d_high * mean(theta) / D_eff(theta)
+    amrex::Real mean_theta = 0.0;            ///< Domain-averaged indicator mean(theta)
+    amrex::Real dirichlet_energy = 0.0;      ///< Extensive Dirichlet energy J(theta, v)
+    amrex::Real rel_residual = 0.0;          ///< ||L v - b||_2 / ||b||_2
+    int solver_iterations = 0;               ///< Linear solver iteration count
+    bool solver_converged = false;           ///< Linear solver convergence flag
+};
+
 /** @brief Evaluates the Reuss lower-endpoint and Voigt upper-endpoint variational network
  * objectives on unit-spaced fine grids with half-cell outer-face Dirichlet BCs.
  *
@@ -67,6 +86,25 @@ public:
     /** @brief Evaluate upper-endpoint objective h(theta) = 1 / J_Voigt(theta) and its gradient. */
     VariationalEval evalUpper(const amrex::MultiFab& mf_theta, amrex::Real s1, amrex::Real s2,
                               amrex::MultiFab& mf_grad);
+
+    /** @brief Evaluate effective diffusivity, tortuosity, and their exact discrete Fréchet
+     *  derivatives d(D_eff)/d(theta_p) and d(tau)/d(theta_p) in a single self-adjoint PDE solve.
+     *
+     *  @param mf_theta          Cellwise phase indicator / density field in [0, 1] (1 comp).
+     *  @param d_high            Diffusivity at theta = 1 (must be > 0).
+     *  @param d_low             Background / contrast diffusivity at theta = 0 (must be > 0).
+     *  @param interp            Cellwise interpolation law (Linear, Harmonic, or SIMP).
+     *  @param simp_power        SIMP exponent p >= 1 when interp == SIMP.
+     *  @param mf_d_deff         Output MultiFab populated with d(D_eff) / d(theta_p).
+     *  @param mf_d_tau          Output MultiFab populated with d(tau) / d(theta_p).
+     *  @param mf_potential_out  Optional output MultiFab populated with the potential field v.
+     *  @return Scalar transport and solver diagnostics.
+     */
+    SensitivityEval evalSensitivity(const amrex::MultiFab& mf_theta, amrex::Real d_high,
+                                    amrex::Real d_low, SensitivityInterpolation interp,
+                                    amrex::Real simp_power, amrex::MultiFab& mf_d_deff,
+                                    amrex::MultiFab& mf_d_tau,
+                                    amrex::MultiFab* mf_potential_out = nullptr);
 
     /** @brief Extensive conductance J_uniform = A_perp / N_dir of a unit-conductivity cube. */
     amrex::Real uniformConductance() const {

@@ -138,6 +138,17 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Compute 3-D diffusive flux magnitude summary statistics over active voxels",
     )
     p_analyze.add_argument(
+        "--electrode-tortuosity",
+        action="store_true",
+        help="Compute blocking-electrode / reaction-source tortuosity (symmetric-cell EIS)",
+    )
+    p_analyze.add_argument(
+        "--inlet",
+        choices=("lo", "hi"),
+        default="lo",
+        help="Open separator face for --electrode-tortuosity: lo or hi (default: lo)",
+    )
+    p_analyze.add_argument(
         "--bpx-electrode",
         choices=("negative", "positive", "separator"),
         default=None,
@@ -481,6 +492,30 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
         )
         result["deff_tensor"] = deff_res.tensor.tolist()
         result["deff_diagonal"] = list(deff_res.diagonal)
+
+    if getattr(args, "electrode_tortuosity", False):
+        et_solver = "pure" if str(args.solver).strip().lower() == "pure" else "auto"
+        try:
+            et_res = oi.electrode_tortuosity(
+                img,
+                phase=args.phase,
+                direction=args.direction,
+                inlet=getattr(args, "inlet", "lo"),
+                solver=et_solver,
+                mlmg_precision=prec,
+                verbose=args.verbose,
+            )
+            result["electrode_tortuosity"] = et_res.to_dict()
+        except oi.PercolationError as exc:
+            result["electrode_tortuosity"] = {
+                "inlet": getattr(args, "inlet", "lo"),
+                "Deff_ratio": 0.0,
+                "tortuosity": None,
+                "open_volume_fraction": 0.0,
+                "through_volume_fraction": 0.0,
+                "dead_end_volume_fraction": 0.0,
+                "note": str(exc),
+            }
 
     bpx_elec = getattr(args, "bpx_electrode", None)
     if bpx_elec is not None:

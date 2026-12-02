@@ -108,6 +108,7 @@ install(FILES
     openimpala/exceptions.py
     openimpala/protocol.py
     openimpala/facade.py
+    openimpala/autograd.py
     openimpala/cli.py
     openimpala/_solver.py
     openimpala/_certify.py
@@ -167,6 +168,8 @@ if(BUILD_TESTING)
             "${PYTHON_TEST_DIR}/test_m1_halfcell_and_twins.py")
         openimpala_add_pytest(pytest_certified_bounds
             "${PYTHON_TEST_DIR}/test_certified_bounds.py")
+        openimpala_add_pytest(pytest_v540_features
+            "${PYTHON_TEST_DIR}/test_v540_features.py")
 
         # --- Tests requiring _core module ---
         openimpala_add_pytest(pytest_enums
