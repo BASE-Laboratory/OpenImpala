@@ -774,3 +774,52 @@ TEST_CASE("ResultsJSON emits null intervals when certified_bounds is infeasible"
     CHECK(cobj["EffectiveDiffusivity_interval"][0].is_null());
     CHECK(cobj["EffectiveDiffusivity_interval"][1].is_null());
 }
+
+TEST_CASE("ResultsJSON emits electrode_tortuosity block with finite and blocked cases",
+          "[ResultsJSON][electrode_tortuosity][v540]") {
+    ResultsJSON writer;
+    writer.setPhysicsConfig(makeConfig("diffusion", 2.0e-10));
+    writer.setVolumeFraction(0.40);
+    writer.addDirectionResult("Z", 0.20);
+
+    ResultsJSON::ElectrodeTortuosityJSONData et_z;
+    et_z.inlet = "lo";
+    et_z.tortuosity = 1.6;
+    et_z.deff_ratio = 0.225;
+    et_z.open_volume_fraction = 0.36;
+    et_z.through_volume_fraction = 0.30;
+    et_z.dead_end_volume_fraction = 0.06;
+    et_z.converged = true;
+    et_z.iterations = 7;
+    et_z.residual_norm = 3.2e-11;
+    writer.setDirectionElectrodeTortuosity("Z", et_z);
+
+    ResultsJSON::ElectrodeTortuosityJSONData et_x;
+    et_x.inlet = "hi";
+    et_x.tortuosity = std::numeric_limits<double>::infinity();
+    et_x.deff_ratio = 0.0;
+    et_x.open_volume_fraction = 0.0;
+    et_x.through_volume_fraction = 0.0;
+    et_x.dead_end_volume_fraction = 0.0;
+    et_x.converged = true;
+    et_x.iterations = 0;
+    et_x.residual_norm = 0.0;
+    writer.setDirectionElectrodeTortuosity("X", et_x);
+
+    auto j = writer.buildJSON();
+    const auto& ez = j["openimpala"]["results"]["Z"]["electrode_tortuosity"];
+    CHECK(ez["inlet"].get<std::string>() == "lo");
+    CHECK(ez["tortuosity"].get<double>() == Approx(1.6));
+    CHECK(ez["Deff_ratio"].get<double>() == Approx(0.225));
+    CHECK(ez["EffectiveDiffusivity"].get<double>() == Approx(0.225 * 2.0e-10));
+    CHECK(ez["open_volume_fraction"].get<double>() == Approx(0.36));
+    CHECK(ez["through_volume_fraction"].get<double>() == Approx(0.30));
+    CHECK(ez["dead_end_volume_fraction"].get<double>() == Approx(0.06));
+    CHECK(ez["converged"].get<bool>() == true);
+    CHECK(ez["iterations"].get<int>() == 7);
+
+    const auto& ex = j["openimpala"]["results"]["X"]["electrode_tortuosity"];
+    CHECK(ex["inlet"].get<std::string>() == "hi");
+    CHECK(ex["tortuosity"].is_null());
+    CHECK(ex["Deff_ratio"].get<double>() == Approx(0.0));
+}

@@ -1,5 +1,18 @@
 # Changelog
 
+## v5.4.0 (2026-12-02)
+
+Differentiable self-adjoint transport sensitivities (`tortuosity_gradient`) with an
+optional zero-runtime-dependency PyTorch `torch.autograd` bridge (`openimpala.autograd`),
+plus blocking-electrode / reaction-source tortuosity (`ElectrodeTortuosity`,
+`electrode_tortuosity`) across C++/MPI/CUDA and pure-Python backends.
+
+- **Exact discrete Fréchet transport sensitivities & PyTorch `autograd` bridge (`Issue #66`)** — `VariationalNetworkObjective::evalSensitivity` (`src/props/CertifiedBounds.H`/`.cpp`) and `openimpala.tortuosity_gradient()` evaluate $D_{\mathrm{eff}}(\theta)$, $\tau(\theta)$, and their exact discrete voxelwise Fréchet gradients $\partial D_{\mathrm{eff}} / \partial\theta_p$ and $\partial\tau / \partial\theta_p$ in a single self-adjoint PDE solve across `"linear"`, `"harmonic"`, and `"simp"` ($p \ge 1$) phase-interpolation laws on both `MLMG` / `HYPRE` C++/MPI/CUDA and pure-Python backends; `openimpala.autograd` (`torch_effective_diffusivity`, `torch_tortuosity`, optional `pip install "openimpala[torch]"`) wraps these sensitivities as `torch.autograd.Function` primitives for 3D, 4D `(B, Z, Y, X)`, and 5D `(B, 1, Z, Y, X)` tensors with zero runtime PyTorch dependency in core `openimpala`
+- **Blocking-electrode / reaction-source tortuosity (`Issue #12`)** — `ElectrodeTortuosity` (`src/props/ElectrodeTortuosity.H`/`.cpp`), `openimpala.electrode_tortuosity()`, and `openimpala.electrode_tortuosity_all()` solve the steady-state volumetric reaction-diffusion / low-frequency symmetric-cell EIS transmission-line problem ($-\nabla\cdot(D\nabla u) = s$ in $\Omega_{\mathrm{open}}$ with half-cell Dirichlet $u = 0$ on the open separator face `inlet="lo" | "hi"` and blocking Neumann collector & lateral faces, normalised by the exact discrete 1D uniform reference $\bar{u}_{\mathrm{1D,disc}} = \tfrac{1}{3} + \tfrac{1}{6 N_{\mathrm{dir}}^2}$) across `float64`, `float32`, and `mixed` `MLMG` precision as well as pure-Python `SciPy`, quantifying `open_volume_fraction`, `through_volume_fraction`, and `dead_end_volume_fraction`
+- **PyBaMM, CLI & `ResultsJSON` integration** — `to_pybamm_parameters(..., tortuosity_mode="electrode", inlet="lo" | "hi")` parameterises electrolyte Bruggeman exponents directly on blocking or blind-pore electrodes, `openimpala analyze --electrode-tortuosity [--inlet lo|hi]` and `Diffusion` (`tortuosity.compute_electrode = 1`, `tortuosity.inlet = lo|hi`) emit `"electrode_tortuosity"` blocks in `ResultsJSON.H`
+
+See the [v5.4.0 release notes](https://github.com/BASE-Laboratory/OpenImpala/releases/tag/v5.4.0).
+
 ## v5.3.1 (2026-12-02)
 
 Dimensional multi-phase tortuosity & normalized `MLMG` residual fixes, CUDA 12

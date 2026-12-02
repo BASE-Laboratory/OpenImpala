@@ -385,6 +385,9 @@ def __getattr__(name):
         "percolation_check",
         "tortuosity",
         "tortuosity_all",
+        "electrode_tortuosity",
+        "electrode_tortuosity_all",
+        "tortuosity_gradient",
         "effective_diffusivity",
         "specific_surface_area",
         "connected_components",
@@ -400,6 +403,8 @@ def __getattr__(name):
         "VolumeFractionResult",
         "PercolationResult",
         "TortuosityResult",
+        "ElectrodeTortuosityResult",
+        "TortuositySensitivityResult",
         "EffectiveDiffusivityResult",
         "SpecificSurfaceAreaResult",
         "ConnectedComponentsResult",
@@ -407,6 +412,10 @@ def __getattr__(name):
         "ThroughThicknessResult",
         "REVStudyResult",
         "CertifiedBoundsResult",
+    }
+    _AUTOGRAD_ATTRS = {
+        "torch_effective_diffusivity",
+        "torch_tortuosity",
     }
     _IO_ATTRS = {
         "calculate_otsu_threshold",
@@ -422,6 +431,15 @@ def __getattr__(name):
         mod = importlib.import_module("openimpala.synthetic")
         globals()["synthetic"] = mod
         return mod
+
+    if name == "autograd":
+        mod = importlib.import_module("openimpala.autograd")
+        globals()["autograd"] = mod
+        return mod
+
+    if name in _AUTOGRAD_ATTRS:
+        ag = importlib.import_module("openimpala.autograd")
+        return getattr(ag, name)
 
     if name in _IO_ATTRS:
         _io = importlib.import_module("openimpala._io")
@@ -459,6 +477,7 @@ __all__ = [
     "__version__",
     "datasets",
     "synthetic",
+    "autograd",
     "core",
     "VoxelImage",
     "Direction",
@@ -480,6 +499,11 @@ __all__ = [
     "percolation_check",
     "tortuosity",
     "tortuosity_all",
+    "electrode_tortuosity",
+    "electrode_tortuosity_all",
+    "tortuosity_gradient",
+    "torch_effective_diffusivity",
+    "torch_tortuosity",
     "effective_diffusivity",
     "specific_surface_area",
     "connected_components",
@@ -502,6 +526,8 @@ __all__ = [
     "VolumeFractionResult",
     "PercolationResult",
     "TortuosityResult",
+    "ElectrodeTortuosityResult",
+    "TortuositySensitivityResult",
     "EffectiveDiffusivityResult",
     "SpecificSurfaceAreaResult",
     "ConnectedComponentsResult",

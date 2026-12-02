@@ -706,6 +706,26 @@ if(NOT GPU_BACKEND STREQUAL "CUDA")
 endif()
 
 # ==============================================================================
+# v5.4.0 Differentiable Sensitivity & Blocking-Electrode Tortuosity MPI Tests
+# ==============================================================================
+openimpala_add_test(tV54SensitivityAndElectrode "${CMAKE_CURRENT_SOURCE_DIR}/tV54SensitivityAndElectrode.cpp")
+
+if(NOT GPU_BACKEND STREQUAL "CUDA")
+    add_test(
+        NAME tV54SensitivityAndElectrode_mpi2
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2
+                ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:tV54SensitivityAndElectrode>
+                amrex.verbose=0
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(tV54SensitivityAndElectrode_mpi2 PROPERTIES
+        ENVIRONMENT "OMPI_ALLOW_RUN_AS_ROOT=1;OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1;OMPI_MCA_rmaps_base_oversubscribe=1;OMP_NUM_THREADS=1"
+        TIMEOUT 300
+    )
+endif()
+
+# ==============================================================================
 # Unit Tests (Catch2 — fast, no MPI/AMReX required)
 # ==============================================================================
 add_subdirectory(unit)

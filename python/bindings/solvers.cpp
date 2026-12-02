@@ -30,6 +30,7 @@
 #include "DeffTensor.H"
 #include "EffectiveDiffusivityHypre.H"
 #include "EffectiveDiffusivityMLMG.H"
+#include "ElectrodeTortuosity.H"
 #include "HypreStructSolver.H"
 #include "TortuosityDirect.H"
 #include "TortuosityHypre.H"
@@ -733,5 +734,147 @@ void init_solvers(py::module_& m) {
         py::arg("time_limit") = 1.0e9, py::arg("compute_lower") = true,
         py::arg("compute_upper") = true, py::arg("return_fields") = false,
         py::arg("max_grid_size") = 32, py::arg("verbose") = 0,
+        py::arg("voxel_size_zyx") = std::make_tuple(1.0, 1.0, 1.0));
+
+    // =========================================================================
+    // ElectrodeTortuosity (blocking-electrode / symmetric-cell EIS tortuosity)
+    // =========================================================================
+    py::class_<ElectrodeTortuosity>(
+        m, "ElectrodeTortuosity",
+        "Matrix-free AMReX MLMG solver for blocking-electrode / reaction-source tortuosity.")
+        .def(py::init([](std::shared_ptr<VoxelImage> img, amrex::Real vf, int phase,
+                         OpenImpala::Direction dir, bool inlet_is_lo,
+                         const std::string& results_path, int verbose, bool write_plotfile,
+                         amrex::Real eps, int maxiter, int max_coarsening_level,
+                         const std::map<int, amrex::Real>& phase_coeffs,
+                         OpenImpala::MLMGPrecision precision) {
+                 if (!img || !img->mf) {
+                     throw std::runtime_error(
+                         "Cannot construct ElectrodeTortuosity on an empty VoxelImage.");
+                 }
+                 return new ElectrodeTortuosity(img->geom, img->ba, img->dm, *(img->mf), vf, phase,
+                                                dir, inlet_is_lo, results_path, verbose,
+                                                write_plotfile, eps, maxiter, max_coarsening_level,
+                                                phase_coeffs, precision);
+             }),
+             py::arg("img"), py::arg("vf") = 0.0, py::arg("phase") = 1,
+             py::arg("dir") = OpenImpala::Direction::Z, py::arg("inlet_is_lo") = true,
+             py::arg("results_path") = ".", py::arg("verbose") = 0,
+             py::arg("write_plotfile") = false, py::arg("eps") = 1.0e-9, py::arg("maxiter") = 200,
+             py::arg("max_coarsening_level") = 30,
+             py::arg("phase_coeffs") = std::map<int, amrex::Real>{},
+             py::arg("precision") = OpenImpala::MLMGPrecision::Float64, py::keep_alive<1, 2>())
+        .def("value", &ElectrodeTortuosity::value, py::arg("refresh") = false,
+             "Compute (or return cached) dimensionless blocking-electrode tortuosity.")
+        .def(
+            "get_solution",
+            [](const ElectrodeTortuosity& self, const VoxelImage& img) {
+                return OpenImpala::multifab_to_numpy(self.getSolutionField(), img.geom, 0);
+            },
+            py::arg("img"),
+            "Extract the dimensionless reaction-potential field as a (nz, ny, nx) NumPy array.")
+        .def_property_readonly("effective_diffusivity", &ElectrodeTortuosity::effectiveDiffusivity)
+        .def_property_readonly("open_volume_fraction", &ElectrodeTortuosity::openVolumeFraction)
+        .def_property_readonly("through_volume_fraction",
+                               &ElectrodeTortuosity::throughVolumeFraction)
+        .def_property_readonly("dead_end_volume_fraction",
+                               &ElectrodeTortuosity::deadEndVolumeFraction)
+        .def_property_readonly("total_volume_fraction", &ElectrodeTortuosity::totalVolumeFraction)
+        .def_property_readonly("inlet_is_lo", &ElectrodeTortuosity::inletIsLo)
+        .def_property_readonly("solver_converged", &ElectrodeTortuosity::getSolverConverged)
+        .def_property_readonly("residual_norm", &ElectrodeTortuosity::getSolverResidual)
+        .def_property_readonly("iterations", &ElectrodeTortuosity::getSolverIterations)
+        .def_property_readonly("precision", &ElectrodeTortuosity::getPrecision);
+
+    // =========================================================================
+    // Differentiable transport sensitivity (exact discrete self-adjoint Fréchet)
+    // =========================================================================
+    m.def(
+        "eval_tortuosity_sensitivity",
+        [](const py::array_t<double, py::array::c_style | py::array::forcecast>& theta_zyx,
+           OpenImpala::Direction dir, amrex::Real d_high, amrex::Real d_low,
+           const std::string& interpolation, amrex::Real simp_power, amrex::Real inner_tol,
+           int inner_maxiter, bool use_hypre, OpenImpala::SolverType hypre_solver,
+           bool return_potential, int max_grid_size,
+           std::tuple<double, double, double> voxel_size_zyx) {
+            auto buf = theta_zyx.request();
+            if (buf.ndim != 3) {
+                throw std::invalid_argument("theta_zyx must be a 3-D array of shape (nz, ny, nx).");
+            }
+            if (!(d_high > 0.0 && d_low > 0.0)) {
+                throw std::invalid_argument("d_high and d_low must be strictly positive.");
+            }
+            if (!(simp_power >= 1.0)) {
+                throw std::invalid_argument("simp_power must be >= 1.0.");
+            }
+            const double dz = std::get<0>(voxel_size_zyx);
+            const double dy = std::get<1>(voxel_size_zyx);
+            const double dx = std::get<2>(voxel_size_zyx);
+            if (!(dx > 0.0 && dy > 0.0 && dz > 0.0)) {
+                throw std::invalid_argument("voxel_size_zyx entries must be positive.");
+            }
+
+            SensitivityInterpolation interp_enum = SensitivityInterpolation::Linear;
+            if (interpolation == "linear" || interpolation == "voigt") {
+                interp_enum = SensitivityInterpolation::Linear;
+            } else if (interpolation == "harmonic" || interpolation == "reuss") {
+                interp_enum = SensitivityInterpolation::Harmonic;
+            } else if (interpolation == "simp") {
+                interp_enum = SensitivityInterpolation::SIMP;
+            } else {
+                throw std::invalid_argument(
+                    "interpolation must be 'linear', 'harmonic', or 'simp'.");
+            }
+
+            const int nz = static_cast<int>(buf.shape[0]);
+            const int ny = static_cast<int>(buf.shape[1]);
+            const int nx = static_cast<int>(buf.shape[2]);
+            amrex::Box domain(amrex::IntVect(0, 0, 0), amrex::IntVect(nx - 1, ny - 1, nz - 1));
+            amrex::RealBox rb(
+                {AMREX_D_DECL(0.0, 0.0, 0.0)},
+                {AMREX_D_DECL(static_cast<amrex::Real>(nx * dx), static_cast<amrex::Real>(ny * dy),
+                              static_cast<amrex::Real>(nz * dz))});
+            amrex::Array<int, AMREX_SPACEDIM> is_per{AMREX_D_DECL(0, 0, 0)};
+            amrex::Geometry geom(domain, &rb, amrex::CoordSys::cartesian, is_per.data());
+            amrex::BoxArray ba(domain);
+            ba.maxSize(std::max(4, max_grid_size));
+            amrex::DistributionMapping dm(ba);
+
+            amrex::MultiFab mf_theta(ba, dm, 1, 0);
+            amrex::MultiFab mf_d_deff(ba, dm, 1, 0);
+            amrex::MultiFab mf_d_tau(ba, dm, 1, 0);
+            std::unique_ptr<amrex::MultiFab> mf_pot;
+            if (return_potential) {
+                mf_pot = std::make_unique<amrex::MultiFab>(ba, dm, 1, 0);
+                mf_pot->setVal(0.0);
+            }
+            OpenImpala::numpy_to_multifab(theta_zyx, mf_theta, geom, 0);
+
+            VariationalNetworkObjective net(geom, ba, dm, dir, use_hypre, hypre_solver, inner_tol,
+                                            inner_maxiter, 0);
+            const SensitivityEval ev =
+                net.evalSensitivity(mf_theta, d_high, d_low, interp_enum, simp_power, mf_d_deff,
+                                    mf_d_tau, mf_pot.get());
+
+            py::dict out;
+            out["effective_diffusivity"] = static_cast<double>(ev.effective_diffusivity);
+            out["tortuosity"] = static_cast<double>(ev.tortuosity);
+            out["mean_theta"] = static_cast<double>(ev.mean_theta);
+            out["dirichlet_energy"] = static_cast<double>(ev.dirichlet_energy);
+            out["rel_residual"] = static_cast<double>(ev.rel_residual);
+            out["iterations"] = ev.solver_iterations;
+            out["converged"] = ev.solver_converged;
+            out["d_deff_d_theta"] = OpenImpala::multifab_to_numpy(mf_d_deff, geom, 0);
+            out["d_tau_d_theta"] = OpenImpala::multifab_to_numpy(mf_d_tau, geom, 0);
+            if (return_potential && mf_pot) {
+                out["potential_field"] = OpenImpala::multifab_to_numpy(*mf_pot, geom, 0);
+            }
+            return out;
+        },
+        py::arg("theta_zyx"), py::arg("dir") = OpenImpala::Direction::Z, py::arg("d_high") = 1.0,
+        py::arg("d_low") = 1.0e-3, py::arg("interpolation") = "linear", py::arg("simp_power") = 3.0,
+        py::arg("inner_tol") = 1.0e-11, py::arg("inner_maxiter") = 200,
+        py::arg("use_hypre") = false, py::arg("hypre_solver") = OpenImpala::SolverType::PCG,
+        py::arg("return_potential") = false, py::arg("max_grid_size") = 32,
         py::arg("voxel_size_zyx") = std::make_tuple(1.0, 1.0, 1.0));
 }

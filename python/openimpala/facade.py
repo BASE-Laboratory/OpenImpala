@@ -1839,6 +1839,8 @@ def to_pybamm_parameters(
     direction: Union[str, "Direction"] = "x",
     voxel_size: Optional[VoxelSizeArg] = None,
     solver: Union[str, "SolverType"] = "auto",
+    tortuosity_mode: str = "flow_through",
+    inlet: str = "lo",
 ) -> dict[str, float]:
     """Compute an in-memory PyBaMM parameter dictionary directly from a 3-D microstructure.
 
@@ -1846,22 +1848,36 @@ def to_pybamm_parameters(
     ``Marquis2019``) so the returned dictionary can be passed straight to
     ``pybamm.ParameterValues(...).update(params, check_already_exists=False)``.
 
-    When *voxel_size* is supplied in metres (or carried by a physical ``VoxelImage`` /
-    CIL ``ImageData`` / OME-Zarr store), dimensional ``[m]`` keys for through-plane
-    electrode/separator thickness and mean equivalent-sphere particle radius are also
-    populated.
+    Set ``tortuosity_mode="electrode"`` (with ``inlet="lo"`` or ``"hi"`` denoting the
+    open separator face) to parameterise the electrolyte Bruggeman exponent from
+    blocking-electrode / symmetric-cell EIS tortuosity rather than two-ended flow-through.
     """
     elec = _normalize_electrode_role(electrode)
     d_int = _parse_direction_int(direction)
     dir_name = _DIR_NAMES[d_int]
+    mode_norm = tortuosity_mode.strip().lower()
+    if mode_norm not in ("flow_through", "electrode"):
+        raise ValueError(
+            f"tortuosity_mode must be 'flow_through' or 'electrode', got {tortuosity_mode!r}"
+        )
 
     staged, (nz, ny, nx), (dz, dy, dx), has_phys_vz = _stage_electrochem_input(
         data, voxel_size=voxel_size
     )
 
     vf_e = volume_fraction(staged, phase=electrolyte_phase)
-    tau_e = tortuosity(staged, phase=electrolyte_phase, direction=dir_name, solver=solver)
-    te_e = tau_e._deff_ratio()
+    if mode_norm == "electrode":
+        et_e = electrode_tortuosity(
+            staged,
+            phase=electrolyte_phase,
+            direction=dir_name,
+            inlet=inlet,
+            solver="mlmg" if str(solver).strip().lower() in ("auto", "mlmg") else "pure",
+        )
+        te_e = et_e._deff_ratio()
+    else:
+        tau_e = tortuosity(staged, phase=electrolyte_phase, direction=dir_name, solver=solver)
+        te_e = tau_e._deff_ratio()
     b_e = _bruggeman_from_ratio(te_e, vf_e.fraction)
 
     elec_cap = elec.capitalize()
@@ -2918,4 +2934,440 @@ def certify_bounds(
         feasibility_violation=float(raw_out.get("feasibility_violation", 0.0)),
         voxel_size=vz_zyx,
     )
+
+
+@dataclasses.dataclass
+class ElectrodeTortuosityResult:
+    """Result of a blocking-electrode / reaction-source tortuosity calculation.
+
+    Models symmetric-cell EIS / uniform electrochemical reaction with an open separator
+    face (``inlet="lo"`` or ``"hi"``) and blocking Neumann collector & lateral faces on
+    the 6-connected pore cluster reachable from the separator face alone.
+    """
+
+    tortuosity: float
+    effective_diffusivity: float
+    open_volume_fraction: float
+    through_volume_fraction: float
+    dead_end_volume_fraction: float
+    total_volume_fraction: float
+    inlet: str
+    direction: str
+    solver_converged: bool
+    iterations: int
+    residual_norm: float
+    solution_field: Optional[np.ndarray] = None
+    plotfile_path: Optional[str] = None
+
+    def _deff_ratio(self) -> float:
+        if self.tortuosity > 0.0 and math.isfinite(self.tortuosity):
+            return float(self.open_volume_fraction) / float(self.tortuosity)
+        return 0.0
+
+    @property
+    def macmullin_number(self) -> float:
+        """Blocking-electrode MacMullin number ``N_M = tau_echem / eps_open``."""
+        deff_r = self._deff_ratio()
+        if deff_r > 0.0 and math.isfinite(deff_r):
+            return 1.0 / deff_r
+        return float("inf")
+
+    @property
+    def bruggeman_exponent(self) -> Optional[float]:
+        """Fitted Bruggeman exponent ``b`` defined by ``eps_open / tau_echem = eps_open ** b``."""
+        deff_r = self._deff_ratio()
+        eps = float(self.open_volume_fraction)
+        if 0.0 < eps < 1.0 and deff_r > 0.0 and math.isfinite(deff_r):
+            return float(math.log(deff_r) / math.log(eps))
+        return None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-serialisable dictionary matching C++ ``ResultsJSON.H``."""
+        deff_r = self._deff_ratio()
+        return {
+            "inlet": self.inlet,
+            "Deff_ratio": float(deff_r),
+            "tortuosity": float(self.tortuosity) if math.isfinite(self.tortuosity) else None,
+            "effective_diffusivity": (
+                float(self.effective_diffusivity)
+                if math.isfinite(self.effective_diffusivity)
+                else 0.0
+            ),
+            "open_volume_fraction": float(self.open_volume_fraction),
+            "through_volume_fraction": float(self.through_volume_fraction),
+            "dead_end_volume_fraction": float(self.dead_end_volume_fraction),
+            "total_volume_fraction": float(self.total_volume_fraction),
+            "converged": bool(self.solver_converged),
+            "iterations": int(self.iterations),
+            "residual_norm": float(self.residual_norm),
+        }
+
+    def _repr_html_(self) -> str:
+        status = "converged" if self.solver_converged else "NOT converged"
+        return (
+            "<table>"
+            "<tr><th>Blocking-Electrode Metric</th><th>Value</th></tr>"
+            f"<tr><td>Direction / Separator</td><td>{self.direction} / {self.inlet}</td></tr>"
+            f"<tr><td>Tortuosity (tau_echem)</td><td>{self.tortuosity:.6f}</td></tr>"
+            f"<tr><td>Effective diffusivity</td><td>{self.effective_diffusivity:.6e}</td></tr>"
+            f"<tr><td>Open / Through / Dead-end VF</td><td>{self.open_volume_fraction:.6f} / "
+            f"{self.through_volume_fraction:.6f} / {self.dead_end_volume_fraction:.6f}</td></tr>"
+            f"<tr><td>Solver status</td><td>{status} ({self.iterations} iters, res={self.residual_norm:.2e})</td></tr>"
+            "</table>"
+        )
+
+
+def electrode_tortuosity(
+    data: DataInputArg,
+    phase: Optional[int] = None,
+    direction: Union[str, "Direction"] = "z",
+    *,
+    inlet: str = "lo",
+    voxel_size: Optional[VoxelSizeArg] = None,
+    phase_diffusivities: Optional[Mapping[int, float]] = None,
+    solver: str = "auto",
+    mlmg_eps: float = 1.0e-9,
+    mlmg_maxiter: int = 200,
+    mlmg_max_coarsening_level: int = 30,
+    mlmg_precision: Union[str, "MLMGPrecision"] = "float64",
+    return_field: bool = True,
+    write_plotfile: bool = False,
+    results_path: Union[str, os.PathLike] = ".",
+    max_grid_size: Union[int, str] = "auto",
+    verbose: int = 0,
+) -> ElectrodeTortuosityResult:
+    """Compute blocking-electrode / reaction-source tortuosity along *direction*.
+
+    Solves the steady-state reaction-diffusion / low-frequency symmetric-cell EIS
+    problem with half-cell Dirichlet ``u = 0`` on the open separator face
+    (``inlet="lo"`` or ``"hi"``) and zero-flux Neumann on the blocking current
+    collector and pore-solid interfaces, over the 6-connected cluster reachable
+    from the separator face alone (capturing blind / dead-end pores).
+    """
+    phase_map = _normalize_phase_diffusivities(phase_diffusivities)
+    if phase is None and not phase_map:
+        raise TypeError(
+            "electrode_tortuosity() missing required argument: 'phase' "
+            "(pass e.g. phase=0 or phase=1, or specify phase_diffusivities={...})"
+        )
+    inlet_key = inlet.strip().lower()
+    if inlet_key in ("lo", "low"):
+        inlet_is_lo = True
+        inlet_canon = "lo"
+    elif inlet_key in ("hi", "high"):
+        inlet_is_lo = False
+        inlet_canon = "hi"
+    else:
+        raise ValueError(f"inlet must be 'lo' or 'hi', got {inlet!r}")
+
+    _normalize_mlmg_precision(mlmg_precision)
+    eff_phase = int(phase) if phase is not None else int(next(iter(phase_map)))
+    _ensure_initialized()
+
+    d_int = _parse_direction_int(direction)
+    dir_upper = _DIR_NAMES[d_int].upper()
+    solver_norm = str(solver).strip().lower()
+    if solver_norm not in ("auto", "mlmg", "pure", "pure-python", "pure_python", "scipy"):
+        raise ValueError(
+            f"Unsupported solver {solver!r} for electrode_tortuosity; choose 'auto', 'mlmg', or 'pure'."
+        )
+
+    if _is_pure_python() or solver_norm in ("pure", "pure-python", "pure_python", "scipy"):
+        from . import _solver
+        from ._io import write_amrex_plotfile
+
+        arr, vz = _resolve_pure_input(data, voxel_size=voxel_size)
+        raw = _solver.solve_electrode_tortuosity(
+            arr,
+            phase=eff_phase,
+            direction=2 - d_int,
+            inlet_is_lo=inlet_is_lo,
+            tol=float(mlmg_eps),
+            maxiter=max(int(mlmg_maxiter), 2000),
+            voxel_size=vz,
+            phase_diffusivities=phase_map if phase_map else None,
+            return_field=bool(return_field or write_plotfile),
+        )
+        if raw["open_volume_fraction"] <= 0.0:
+            raise PercolationError(
+                f"No conducting pores are reachable from the {inlet_canon} separator face "
+                f"in the {_DIR_NAMES[d_int]} direction."
+            )
+        if not raw["solver_converged"]:
+            raise ConvergenceError(
+                f"ElectrodeTortuosity solver did not converge after {raw['iterations']} "
+                f"iterations (residual={raw['residual_norm']:.2e})"
+            )
+        plt_path: Optional[str] = None
+        if write_plotfile and raw["solution_field"] is not None:
+            subdir = f"electrode_tortuosity_{inlet_canon}_{d_int}"
+            out_dir = write_amrex_plotfile(
+                Path(results_path) / subdir,
+                {"reaction_potential": raw["solution_field"]},
+                voxel_size=vz,
+            )
+            plt_path = str(out_dir)
+
+        return ElectrodeTortuosityResult(
+            tortuosity=float(raw["tortuosity"]),
+            effective_diffusivity=float(raw["effective_diffusivity"]),
+            open_volume_fraction=float(raw["open_volume_fraction"]),
+            through_volume_fraction=float(raw["through_volume_fraction"]),
+            dead_end_volume_fraction=float(raw["dead_end_volume_fraction"]),
+            total_volume_fraction=float(raw["total_volume_fraction"]),
+            inlet=inlet_canon,
+            direction=dir_upper,
+            solver_converged=bool(raw["solver_converged"]),
+            iterations=int(raw["iterations"]),
+            residual_norm=float(raw["residual_norm"]),
+            solution_field=raw["solution_field"] if return_field else None,
+            plotfile_path=plt_path,
+        )
+
+    _core = _get_core()
+    img = _numpy_to_voxelimage(data, max_grid_size, voxel_size=voxel_size)
+    d_enum = _parse_direction(direction)
+    prec_enum = _parse_mlmg_precision(mlmg_precision)
+    res_dir = os.fspath(results_path)
+
+    et = _core.ElectrodeTortuosity(
+        img,
+        vf=0.0,
+        phase=eff_phase,
+        dir=d_enum,
+        inlet_is_lo=inlet_is_lo,
+        results_path=res_dir,
+        verbose=int(verbose),
+        write_plotfile=bool(write_plotfile),
+        eps=float(mlmg_eps),
+        maxiter=int(mlmg_maxiter),
+        max_coarsening_level=int(mlmg_max_coarsening_level),
+        phase_coeffs=phase_map,
+        precision=prec_enum,
+    )
+    if float(et.open_volume_fraction) <= 0.0:
+        raise PercolationError(
+            f"No conducting pores are reachable from the {inlet_canon} separator face "
+            f"in the {_DIR_NAMES[d_int]} direction."
+        )
+    tau_val = float(et.value())
+    if not bool(et.solver_converged):
+        raise ConvergenceError(
+            f"ElectrodeTortuosity solver did not converge after {et.iterations} "
+            f"iterations (residual={et.residual_norm:.2e})"
+        )
+    sol_arr = et.get_solution(img) if return_field else None
+    plt_cpp: Optional[str] = (
+        str(Path(res_dir) / f"electrode_tortuosity_{inlet_canon}_{d_int}")
+        if write_plotfile
+        else None
+    )
+    return ElectrodeTortuosityResult(
+        tortuosity=tau_val,
+        effective_diffusivity=float(et.effective_diffusivity),
+        open_volume_fraction=float(et.open_volume_fraction),
+        through_volume_fraction=float(et.through_volume_fraction),
+        dead_end_volume_fraction=float(et.dead_end_volume_fraction),
+        total_volume_fraction=float(et.total_volume_fraction),
+        inlet=inlet_canon,
+        direction=dir_upper,
+        solver_converged=bool(et.solver_converged),
+        iterations=int(et.iterations),
+        residual_norm=float(et.residual_norm),
+        solution_field=sol_arr,
+        plotfile_path=plt_cpp,
+    )
+
+
+def electrode_tortuosity_all(
+    data: DataInputArg,
+    phase: Optional[int] = None,
+    *,
+    inlet: str = "lo",
+    voxel_size: Optional[VoxelSizeArg] = None,
+    phase_diffusivities: Optional[Mapping[int, float]] = None,
+    solver: str = "auto",
+    mlmg_eps: float = 1.0e-9,
+    mlmg_maxiter: int = 200,
+    mlmg_precision: Union[str, "MLMGPrecision"] = "float64",
+    return_field: bool = False,
+    max_grid_size: Union[int, str] = "auto",
+    verbose: int = 0,
+) -> dict[str, Optional[ElectrodeTortuosityResult]]:
+    """Compute blocking-electrode tortuosity along all 3 axes ``('x', 'y', 'z')``."""
+    out: dict[str, Optional[ElectrodeTortuosityResult]] = {}
+    for axis in ("x", "y", "z"):
+        try:
+            out[axis] = electrode_tortuosity(
+                data,
+                phase=phase,
+                direction=axis,
+                inlet=inlet,
+                voxel_size=voxel_size,
+                phase_diffusivities=phase_diffusivities,
+                solver=solver,
+                mlmg_eps=mlmg_eps,
+                mlmg_maxiter=mlmg_maxiter,
+                mlmg_precision=mlmg_precision,
+                return_field=return_field,
+                max_grid_size=max_grid_size,
+                verbose=verbose,
+            )
+        except PercolationError:
+            out[axis] = None
+    return out
+
+
+@dataclasses.dataclass
+class TortuositySensitivityResult:
+    """Result of an exact discrete self-adjoint Fréchet transport sensitivity solve.
+
+    For a continuous voxelwise indicator/density field ``theta`` in ``[0, 1]`` with
+    cellwise diffusivity ``D_p(theta_p)`` (``"linear"``, ``"harmonic"``, or ``"simp"``),
+    computes ``effective_diffusivity``, ``tortuosity = d_high * mean(theta) / D_eff``,
+    and their exact discrete voxelwise gradients ``d_deff_d_theta`` and ``d_tau_d_theta``
+    in a single self-adjoint PDE solve.
+    """
+
+    effective_diffusivity: float
+    tortuosity: float
+    mean_theta: float
+    d_deff_d_theta: np.ndarray
+    d_tau_d_theta: np.ndarray
+    direction: str
+    interpolation: str
+    d_high: float
+    d_low: float
+    simp_power: float
+    solver_converged: bool
+    iterations: int
+    residual_norm: float
+    potential_field: Optional[np.ndarray] = None
+
+    def _repr_html_(self) -> str:
+        return (
+            "<table>"
+            "<tr><th>Sensitivity Metric</th><th>Value</th></tr>"
+            f"<tr><td>Direction / Law</td><td>{self.direction} / {self.interpolation}</td></tr>"
+            f"<tr><td>D_eff(theta)</td><td>{self.effective_diffusivity:.6e}</td></tr>"
+            f"<tr><td>Tortuosity(theta)</td><td>{self.tortuosity:.6f}</td></tr>"
+            f"<tr><td>Mean theta</td><td>{self.mean_theta:.6f}</td></tr>"
+            f"<tr><td>||d D_eff / d theta||_2</td><td>{float(np.linalg.norm(self.d_deff_d_theta)):.6e}</td></tr>"
+            f"<tr><td>||d tau / d theta||_2</td><td>{float(np.linalg.norm(self.d_tau_d_theta)):.6e}</td></tr>"
+            "</table>"
+        )
+
+
+def tortuosity_gradient(
+    theta: Any,
+    *,
+    direction: Union[str, "Direction"] = "z",
+    d_high: float = 1.0,
+    d_low: float = 1.0e-3,
+    interpolation: str = "linear",
+    simp_power: float = 3.0,
+    voxel_size: Optional[VoxelSizeArg] = None,
+    solver: str = "mlmg",
+    inner_tol: float = 1.0e-11,
+    inner_maxiter: int = 200,
+    return_potential: bool = False,
+    max_grid_size: Union[int, str] = "auto",
+) -> TortuositySensitivityResult:
+    """Compute ``D_eff(theta)``, ``tau(theta)``, and exact Fréchet gradients w.r.t. ``theta``.
+
+    Uses exact discrete self-adjointness of the 7-point harmonic-mean finite-volume
+    Dirichlet energy so the full 3-D gradient with respect to all ``N`` voxels requires
+    only a single forward PDE solve (zero adjoint overhead).
+    """
+    if not (d_high > 0.0 and d_low > 0.0):
+        raise ValueError(f"d_high and d_low must be > 0, got d_high={d_high}, d_low={d_low}")
+    if simp_power < 1.0:
+        raise ValueError(f"simp_power must be >= 1.0, got {simp_power}")
+
+    interp_norm = interpolation.strip().lower()
+    if interp_norm in ("linear", "voigt"):
+        interp_norm = "linear"
+    elif interp_norm in ("harmonic", "reuss"):
+        interp_norm = "harmonic"
+    elif interp_norm != "simp":
+        raise ValueError(
+            f"interpolation must be 'linear', 'harmonic', or 'simp', got {interpolation!r}"
+        )
+
+    _ensure_initialized()
+    d_int = _parse_direction_int(direction)
+    dir_upper = _DIR_NAMES[d_int].upper()
+    numpy_axis = 2 - d_int
+
+    if isinstance(theta, np.ndarray) and np.issubdtype(theta.dtype, np.floating):
+        if theta.ndim != 3:
+            raise ValueError(f"tortuosity_gradient expects a 3-D array, got shape {theta.shape}")
+        th_zyx = np.ascontiguousarray(np.clip(theta, 0.0, 1.0), dtype=np.float64)
+        vz_zyx = _normalize_voxel_size(voxel_size)
+    else:
+        th_zyx, vz_zyx = _extract_greyscale_array(theta, voxel_size=voxel_size)
+
+    solver_norm = solver.strip().lower()
+    if _is_pure_python() or solver_norm in ("pure", "pure-python", "pure_python", "scipy"):
+        from . import _certify
+
+        raw_out = _certify.eval_sensitivity_pure(
+            th_zyx,
+            direction=numpy_axis,
+            d_high=float(d_high),
+            d_low=float(d_low),
+            interpolation=interp_norm,
+            simp_power=float(simp_power),
+            inner_tol=float(inner_tol),
+            inner_maxiter=max(int(inner_maxiter), 400),
+            return_potential=bool(return_potential),
+            voxel_size_zyx=vz_zyx,
+        )
+    else:
+        _core = _get_core()
+        dir_enum = getattr(_core.Direction, dir_upper)
+        use_hypre = solver_norm not in ("mlmg", "auto")
+        hypre_st = _core.SolverType.PCG
+        if use_hypre and solver_norm not in ("hypre", "pcg"):
+            hypre_st = _parse_solver_type(solver_norm)
+        mgs = (
+            _auto_grid_size(th_zyx.shape)
+            if isinstance(max_grid_size, str)
+            else int(max_grid_size)
+        )
+        raw_out = dict(
+            _core.eval_tortuosity_sensitivity(
+                th_zyx,
+                dir=dir_enum,
+                d_high=float(d_high),
+                d_low=float(d_low),
+                interpolation=interp_norm,
+                simp_power=float(simp_power),
+                inner_tol=float(inner_tol),
+                inner_maxiter=int(inner_maxiter),
+                use_hypre=bool(use_hypre),
+                hypre_solver=hypre_st,
+                return_potential=bool(return_potential),
+                max_grid_size=int(mgs),
+                voxel_size_zyx=vz_zyx,
+            )
+        )
+
+    return TortuositySensitivityResult(
+        effective_diffusivity=float(raw_out["effective_diffusivity"]),
+        tortuosity=float(raw_out["tortuosity"]),
+        mean_theta=float(raw_out["mean_theta"]),
+        d_deff_d_theta=np.asarray(raw_out["d_deff_d_theta"], dtype=np.float64),
+        d_tau_d_theta=np.asarray(raw_out["d_tau_d_theta"], dtype=np.float64),
+        direction=dir_upper,
+        interpolation=interp_norm,
+        d_high=float(d_high),
+        d_low=float(d_low),
+        simp_power=float(simp_power),
+        solver_converged=bool(raw_out["converged"]),
+        iterations=int(raw_out["iterations"]),
+        residual_norm=float(raw_out["rel_residual"]),
+        potential_field=raw_out.get("potential_field"),
+    )
+
 

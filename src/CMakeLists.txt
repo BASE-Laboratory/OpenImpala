@@ -43,6 +43,7 @@ set(PROPS_SOURCES
     props/DeffTensor.cpp
     props/EffectiveDiffusivityHypre.cpp
     props/EffectiveDiffusivityMLMG.cpp
+    props/ElectrodeTortuosity.cpp
     props/FloodFill.cpp
     props/FluxField.cpp
     props/HypreStructSolver.cpp
