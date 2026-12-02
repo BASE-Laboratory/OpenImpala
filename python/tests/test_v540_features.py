@@ -428,7 +428,7 @@ def test_electrode_tortuosity_orientation_asymmetry_and_precisions() -> None:
 def test_electrode_tortuosity_dead_end_blind_pores_pybamm_and_cli(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    from openimpala._io import write_zarr_volume
+    import struct
 
     # 1. Trunk + collector dead-end pocket + blind separator pore -> tau_echem > tau_flow
     pocket = np.zeros((8, 8, 8), dtype=np.int32)
@@ -476,18 +476,50 @@ def test_electrode_tortuosity_dead_end_blind_pores_pybamm_and_cli(
     assert np.isfinite(params["Positive electrode Bruggeman coefficient (electrolyte)"])
     assert params["Positive electrode thickness [m]"] == pytest.approx(8 * 0.5e-6)
 
-    # CLI `openimpala analyze --electrode-tortuosity --inlet lo` on OME-Zarr blind-pore store
-    zarr_path = tmp_path / "blind.ome.zarr"
-    write_zarr_volume(zarr_path, blind, voxel_size=0.5, unit="micrometer")
+    # CLI `openimpala analyze --electrode-tortuosity --inlet lo` on zero-dependency 3-D TIFF
+    tif_path = tmp_path / "blind.tif"
+    tif_u8 = np.where(blind == 1, 0, 255).astype("<u1")  # dark_is_pore => 0 maps to phase 0
+    nz_t, ny_t, nx_t = tif_u8.shape
+    chunks = [b"II" + struct.pack("<HI", 42, 8)]
+    pos = 8
+    for z_idx in range(nz_t):
+        raw = tif_u8[z_idx].tobytes()
+        pad = b"\x00" if (len(raw) % 2) else b""
+        data_off = pos + 2 + 10 * 12 + 4
+        next_ifd = (data_off + len(raw) + len(pad)) if z_idx < nz_t - 1 else 0
+        entries = [
+            (256, 4, struct.pack("<I", nx_t)),
+            (257, 4, struct.pack("<I", ny_t)),
+            (258, 3, struct.pack("<HH", 8, 0)),
+            (259, 3, struct.pack("<HH", 1, 0)),
+            (262, 3, struct.pack("<HH", 1, 0)),
+            (273, 4, struct.pack("<I", data_off)),
+            (277, 3, struct.pack("<HH", 1, 0)),
+            (278, 4, struct.pack("<I", ny_t)),
+            (279, 4, struct.pack("<I", len(raw))),
+            (339, 3, struct.pack("<HH", 1, 0)),
+        ]
+        ifd = struct.pack("<H", len(entries))
+        for tag, ftype, val4 in entries:
+            ifd += struct.pack("<HHI4s", tag, ftype, 1, val4)
+        ifd += struct.pack("<I", next_ifd)
+        chunks.extend([ifd, raw, pad])
+        pos = next_ifd
+    tif_path.write_bytes(b"".join(chunks))
+
     capsys.readouterr()
     rc = cli_main(
         [
             "analyze",
-            str(zarr_path),
+            str(tif_path),
             "--phase",
-            "1",
+            "0",
+            "--threshold",
+            "128",
             "--direction",
             "z",
+            "--voxel-size",
+            "0.5e-6",
             "--electrode-tortuosity",
             "--inlet",
             "lo",
