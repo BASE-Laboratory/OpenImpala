@@ -8,6 +8,7 @@
 
 #include "ImageLoader.H"
 
+#include "CertifiedBounds.H"
 #include "ConnectedComponents.H"
 #include "DeffTensor.H"
 #include "EffectiveDiffusivityHypre.H"
@@ -578,7 +579,9 @@ void runFlowThrough(const amrex::Geometry& geom, const amrex::BoxArray& ba,
                     const OpenImpala::PhysicsConfig& physics_config, const std::string& filename,
                     const std::string& provenance_sample_id, const std::string& provenance_uri,
                     const std::string& bpx_electrode, int verbose, bool write_plotfiles,
-                    const std::filesystem::path& chk_dir, bool chk_restart) {
+                    const std::filesystem::path& chk_dir, bool chk_restart,
+                    const amrex::MultiFab* mf_u_grey = nullptr, bool cert_enable = false,
+                    const OpenImpala::CertifiedBoundsConfig& cert_cfg = {}) {
     if (verbose >= 1 && amrex::ParallelDescriptor::IOProcessor()) {
         amrex::Print() << "\n--- Full Domain Calculation: Tortuosity via Flow-Through ---\n";
     }
@@ -623,6 +626,7 @@ void runFlowThrough(const amrex::Geometry& geom, const amrex::BoxArray& ba,
     std::map<std::string, amrex::Real> tortuosity_results;
     std::map<std::string, amrex::Real> deff_ratio_results;
     std::map<std::string, OpenImpala::FluxStats> dir_flux_stats;
+    std::map<std::string, OpenImpala::ResultsJSON::CertifiedBoundsJSONData> dir_cert_bounds;
     std::string direction_str;
     {
         amrex::ParmParse pp;
@@ -670,6 +674,7 @@ void runFlowThrough(const amrex::Geometry& geom, const amrex::BoxArray& ba,
                                                                    : "Z";
 
         const std::filesystem::path chk_meta = chk_dir / ("flow_" + dir_char + ".json");
+        bool restored = false;
         if (!chk_dir.empty() && chk_restart && broadcastFileExists(chk_meta)) {
             amrex::Real loaded_vals[2] = {0.0, 0.0};
             int loaded_conv = 0;
@@ -706,85 +711,134 @@ void runFlowThrough(const amrex::Geometry& geom, const amrex::BoxArray& ba,
                 amrex::Print() << "  Restored flow-through direction " << dir_char
                                << " from checkpoint (tau=" << loaded_vals[0] << ")\n";
             }
-            continue;
+            restored = true;
         }
 
-        if (verbose >= 1 && amrex::ParallelDescriptor::IOProcessor()) {
-            amrex::Print() << "\n--- Solving for Tortuosity in Direction: " << dir_char << " ---\n";
-        }
+        if (!restored) {
+            if (verbose >= 1 && amrex::ParallelDescriptor::IOProcessor()) {
+                amrex::Print() << "\n--- Solving for Tortuosity in Direction: " << dir_char
+                               << " ---\n";
+            }
 
-        amrex::Real tau = 0.0;
-        bool dir_converged = false;
-        amrex::MultiFab mf_sol_save;
-        if (OpenImpala::isMLMGSolverString(solver_str)) {
-            OpenImpala::TortuosityMLMG tort_solver(geom_tort, ba, dm, mf_phase, volume_fraction,
-                                                   phase_id, dir, results_path.string(), vlo, vhi,
-                                                   verbose, write_plotfiles);
-            tau = tort_solver.value();
-            dir_converged = tort_solver.getSolverConverged();
-            if (dir_converged && calc_flux_stats) {
-                dir_flux_stats[dir_char] = tort_solver.computeFluxStats(flux_hist_bins);
-            }
-            if (!chk_dir.empty() && dir_converged) {
-                mf_sol_save.define(ba, dm, 1, 0);
-                amrex::Copy(mf_sol_save, tort_solver.getSolutionField(), 0, 0, 1, 0);
-            }
-        } else {
-            auto solver_type_enum = OpenImpala::parseSolverType(solver_str);
-            OpenImpala::TortuosityHypre tort_solver(
-                geom_tort, ba, dm, mf_phase, volume_fraction, phase_id, dir, solver_type_enum,
-                results_path.string(), vlo, vhi, verbose, write_plotfiles);
-            tau = tort_solver.value();
-            dir_converged = tort_solver.getSolverConverged();
-            if (dir_converged && calc_flux_stats) {
-                dir_flux_stats[dir_char] = tort_solver.computeFluxStats(flux_hist_bins);
-            }
-            if (!chk_dir.empty() && dir_converged) {
-                mf_sol_save.define(ba, dm, 1, 0);
-                amrex::Copy(mf_sol_save, tort_solver.getSolutionField(), 0, 0, 1, 0);
-            }
-        }
-        amrex::Real D_eff_ratio =
-            (tau > 0.0 && !std::isnan(tau) && !std::isinf(tau)) ? volume_fraction / tau : 0.0;
-
-        tortuosity_results["Tortuosity_" + dir_char] = tau;
-        deff_ratio_results[dir_char] = D_eff_ratio;
-        if (!dir_converged) {
-            all_converged = false;
-        }
-
-        if (!chk_dir.empty() && dir_converged) {
-            const std::filesystem::path sol_prefix = chk_dir / ("flow_sol_" + dir_char);
-            amrex::VisMF::Write(mf_sol_save, sol_prefix.string());
-            amrex::ParallelDescriptor::Barrier();
-            if (amrex::ParallelDescriptor::IOProcessor()) {
-                nlohmann::ordered_json cj;
-                cj["direction"] = dir_char;
-                cj["tortuosity"] = tau;
-                cj["deff_ratio"] = D_eff_ratio;
-                cj["converged"] = dir_converged;
-                auto fs_it = dir_flux_stats.find(dir_char);
-                if (fs_it != dir_flux_stats.end()) {
-                    cj["flux_stats"]["mean_magnitude"] = fs_it->second.mean_magnitude;
-                    cj["flux_stats"]["max_magnitude"] = fs_it->second.max_magnitude;
-                    cj["flux_stats"]["std_magnitude"] = fs_it->second.std_magnitude;
-                    cj["flux_stats"]["histogram_edges"] = fs_it->second.histogram_edges;
-                    cj["flux_stats"]["histogram_counts"] = fs_it->second.histogram_counts;
+            amrex::Real tau = 0.0;
+            bool dir_converged = false;
+            amrex::MultiFab mf_sol_save;
+            if (OpenImpala::isMLMGSolverString(solver_str)) {
+                OpenImpala::TortuosityMLMG tort_solver(geom_tort, ba, dm, mf_phase, volume_fraction,
+                                                       phase_id, dir, results_path.string(), vlo,
+                                                       vhi, verbose, write_plotfiles);
+                tau = tort_solver.value();
+                dir_converged = tort_solver.getSolverConverged();
+                if (dir_converged && calc_flux_stats) {
+                    dir_flux_stats[dir_char] = tort_solver.computeFluxStats(flux_hist_bins);
                 }
-                std::ofstream ofs(chk_meta);
-                ofs << cj.dump(2) << "\n";
+                if (!chk_dir.empty() && dir_converged) {
+                    mf_sol_save.define(ba, dm, 1, 0);
+                    amrex::Copy(mf_sol_save, tort_solver.getSolutionField(), 0, 0, 1, 0);
+                }
+            } else {
+                auto solver_type_enum = OpenImpala::parseSolverType(solver_str);
+                OpenImpala::TortuosityHypre tort_solver(
+                    geom_tort, ba, dm, mf_phase, volume_fraction, phase_id, dir, solver_type_enum,
+                    results_path.string(), vlo, vhi, verbose, write_plotfiles);
+                tau = tort_solver.value();
+                dir_converged = tort_solver.getSolverConverged();
+                if (dir_converged && calc_flux_stats) {
+                    dir_flux_stats[dir_char] = tort_solver.computeFluxStats(flux_hist_bins);
+                }
+                if (!chk_dir.empty() && dir_converged) {
+                    mf_sol_save.define(ba, dm, 1, 0);
+                    amrex::Copy(mf_sol_save, tort_solver.getSolutionField(), 0, 0, 1, 0);
+                }
             }
-            amrex::ParallelDescriptor::Barrier();
+            amrex::Real D_eff_ratio =
+                (tau > 0.0 && !std::isnan(tau) && !std::isinf(tau)) ? volume_fraction / tau : 0.0;
+
+            tortuosity_results["Tortuosity_" + dir_char] = tau;
+            deff_ratio_results[dir_char] = D_eff_ratio;
+            if (!dir_converged) {
+                all_converged = false;
+            }
+
+            if (!chk_dir.empty() && dir_converged) {
+                const std::filesystem::path sol_prefix = chk_dir / ("flow_sol_" + dir_char);
+                amrex::VisMF::Write(mf_sol_save, sol_prefix.string());
+                amrex::ParallelDescriptor::Barrier();
+                if (amrex::ParallelDescriptor::IOProcessor()) {
+                    nlohmann::ordered_json cj;
+                    cj["direction"] = dir_char;
+                    cj["tortuosity"] = tau;
+                    cj["deff_ratio"] = D_eff_ratio;
+                    cj["converged"] = dir_converged;
+                    auto fs_it = dir_flux_stats.find(dir_char);
+                    if (fs_it != dir_flux_stats.end()) {
+                        cj["flux_stats"]["mean_magnitude"] = fs_it->second.mean_magnitude;
+                        cj["flux_stats"]["max_magnitude"] = fs_it->second.max_magnitude;
+                        cj["flux_stats"]["std_magnitude"] = fs_it->second.std_magnitude;
+                        cj["flux_stats"]["histogram_edges"] = fs_it->second.histogram_edges;
+                        cj["flux_stats"]["histogram_counts"] = fs_it->second.histogram_counts;
+                    }
+                    std::ofstream ofs(chk_meta);
+                    ofs << cj.dump(2) << "\n";
+                }
+                amrex::ParallelDescriptor::Barrier();
+            }
+
+            if (amrex::ParallelDescriptor::IOProcessor()) {
+                amrex::Print() << "  >>> Calculated Tortuosity (" << dir_char << "): " << std::fixed
+                               << std::setprecision(8) << tau << " <<<\n";
+                if (physics_config.type != OpenImpala::PhysicsType::Diffusion) {
+                    amrex::Print()
+                        << "  >>> " << physics_config.eff_property_label << " (" << dir_char
+                        << "): " << std::scientific << physics_config.effectiveProperty(D_eff_ratio)
+                        << std::defaultfloat << " <<<\n";
+                }
+            }
         }
 
-        if (amrex::ParallelDescriptor::IOProcessor()) {
-            amrex::Print() << "  >>> Calculated Tortuosity (" << dir_char << "): " << std::fixed
-                           << std::setprecision(8) << tau << " <<<\n";
-            if (physics_config.type != OpenImpala::PhysicsType::Diffusion) {
-                amrex::Print() << "  >>> " << physics_config.eff_property_label << " (" << dir_char
-                               << "): " << std::scientific
-                               << physics_config.effectiveProperty(D_eff_ratio) << std::defaultfloat
-                               << " <<<\n";
+        if (cert_enable && mf_u_grey != nullptr) {
+            if (verbose >= 1 && amrex::ParallelDescriptor::IOProcessor()) {
+                amrex::Print() << "  Computing Certified Greyscale Bounds (" << dir_char
+                               << ", eps=" << cert_cfg.eps << ", k=" << cert_cfg.refinement
+                               << ")...\n";
+            }
+            const auto cb_res = OpenImpala::CertifiedBoundsSolver::certify(
+                geom_tort, ba, dm, *mf_u_grey, dir, cert_cfg);
+
+            OpenImpala::ResultsJSON::CertifiedBoundsJSONData cb_j;
+            cb_j.j_lower = cb_res.j_lower;
+            cb_j.j_upper = cb_res.j_upper;
+            cb_j.primal_lower = cb_res.lower.primal_value;
+            cb_j.primal_upper = cb_res.upper.primal_value;
+            cb_j.phi_min = cb_res.phi_min;
+            cb_j.phi_max = cb_res.phi_max;
+            cb_j.tau_lower = cb_res.tau_lower;
+            cb_j.tau_upper_finite = cb_res.tau_upper_finite;
+            cb_j.tau_upper = cb_res.tau_upper;
+            cb_j.dual_gap_rel_lower =
+                cb_res.lower.history.empty() ? 0.0 : cb_res.lower.history.back().rel_gap;
+            cb_j.dual_gap_rel_upper =
+                cb_res.upper.history.empty() ? 0.0 : cb_res.upper.history.back().rel_gap;
+            cb_j.solver_slack_lower = cb_res.lower.solver_cert_err;
+            cb_j.solver_slack_upper = cb_res.upper.solver_cert_err;
+            cb_j.eps = cb_res.eps;
+            cb_j.sigma_ratio = cert_cfg.sigma_ratio;
+            cb_j.refinement = cb_res.refinement;
+            cb_j.psf_sigma_fine = cb_res.psf_sigma_fine;
+            cb_j.coarse_nx = domain_box.length(0);
+            cb_j.coarse_ny = domain_box.length(1);
+            cb_j.coarse_nz = domain_box.length(2);
+            cb_j.fine_nx = domain_box.length(0) * cb_res.refinement;
+            cb_j.fine_ny = domain_box.length(1) * cb_res.refinement;
+            cb_j.fine_nz = domain_box.length(2) * cb_res.refinement;
+            cb_j.fista_iters_lower = cb_res.lower.fista_iters;
+            cb_j.fista_iters_upper = cb_res.upper.fista_iters;
+            dir_cert_bounds[dir_char] = cb_j;
+
+            if (amrex::ParallelDescriptor::IOProcessor()) {
+                amrex::Print() << "  >>> Certified D_eff/D_0 Bounds (" << dir_char << "): ["
+                               << std::fixed << std::setprecision(8) << cb_res.j_lower << ", "
+                               << cb_res.j_upper << "] <<<\n";
             }
         }
     }
@@ -804,6 +858,9 @@ void runFlowThrough(const amrex::Geometry& geom, const amrex::BoxArray& ba,
         json_writer.setDirectionFluxStats(dir_k, fs.mean_magnitude, fs.max_magnitude,
                                           fs.std_magnitude, fs.histogram_edges,
                                           fs.histogram_counts);
+    }
+    for (const auto& [dir_k, cb_j] : dir_cert_bounds) {
+        json_writer.setDirectionCertifiedBounds(dir_k, cb_j);
     }
     if (!bpx_electrode.empty()) {
         json_writer.setBPXElectrode(bpx_electrode);
@@ -829,6 +886,10 @@ void runFlowThrough(const amrex::Geometry& geom, const amrex::BoxArray& ba,
             for (const auto& pair : deff_ratio_results) {
                 physics_config.writeDirectionResults(outfile, pair.first, pair.second,
                                                      volume_fraction);
+            }
+            for (const auto& [dir_k, cb_j] : dir_cert_bounds) {
+                outfile << "CertifiedBounds_" << dir_k << ": [" << std::fixed
+                        << std::setprecision(9) << cb_j.j_lower << ", " << cb_j.j_upper << "]\n";
             }
             outfile.close();
         } else {
@@ -969,10 +1030,82 @@ int main(int argc, char* argv[]) {
         }
         amrex::ParallelDescriptor::Barrier();
 
+        bool io_is_greyscale = false;
+        amrex::Real io_greyscale_threshold = -1.0;
+        bool cert_enable = false;
+        amrex::Real cert_u_phase0 = 0.0;
+        amrex::Real cert_u_phase1 = 0.0;
+        OpenImpala::CertifiedBoundsConfig cert_cfg;
+        {
+            amrex::ParmParse pp_io("io");
+            pp_io.query("is_greyscale", io_is_greyscale);
+            pp_io.query("threshold", io_greyscale_threshold);
+
+            amrex::ParmParse pp_cert("cert");
+            if (pp_cert.contains("eps")) {
+                cert_enable = true;
+            }
+            pp_cert.query("enable", cert_enable);
+            pp_cert.query("refinement", cert_cfg.refinement);
+            pp_cert.query("psf_sigma_fine", cert_cfg.psf_sigma_fine);
+            pp_cert.query("psf_truncate", cert_cfg.psf_truncate);
+            pp_cert.query("eps", cert_cfg.eps);
+            pp_cert.query("sigma_ratio", cert_cfg.sigma_ratio);
+            pp_cert.query("sigma2_lower", cert_cfg.sigma_ratio);
+            pp_cert.query("upper_reg_ratio", cert_cfg.upper_reg_ratio);
+            pp_cert.query("max_fista_iters", cert_cfg.max_fista_iters);
+            pp_cert.query("rtol", cert_cfg.rtol);
+            pp_cert.query("check_every", cert_cfg.check_every);
+            pp_cert.query("inner_tol", cert_cfg.inner_tol);
+            pp_cert.query("inner_maxiter", cert_cfg.inner_maxiter);
+            pp_cert.query("time_limit", cert_cfg.time_limit);
+            pp_cert.query("u_phase0", cert_u_phase0);
+            pp_cert.query("u_phase1", cert_u_phase1);
+            cert_cfg.verbose = (main_verbose > 1) ? (main_verbose - 1) : 0;
+            pp_cert.query("verbose", cert_cfg.verbose);
+            if (!OpenImpala::isMLMGSolverString(main_solver_str)) {
+                cert_cfg.use_hypre = true;
+                cert_cfg.hypre_solver = OpenImpala::parseSolverType(main_solver_str);
+            }
+        }
+
         OpenImpala::ImageData img;
+        OpenImpala::GreyscaleImageData gimg;
+        const amrex::MultiFab* grey_mf_ptr = nullptr;
         try {
-            img = OpenImpala::loadImage(full_input_path, main_hdf5_dataset, main_threshold_val,
-                                        main_box_size, main_verbose);
+            if (cert_enable || io_is_greyscale) {
+                gimg = OpenImpala::loadGreyscaleImage(full_input_path, main_hdf5_dataset,
+                                                      main_box_size, cert_u_phase0, cert_u_phase1,
+                                                      main_verbose);
+                grey_mf_ptr = &gimg.mf_u;
+                img.domain_box = gimg.domain_box;
+                img.ba = gimg.ba;
+                img.dm = gimg.dm;
+                amrex::RealBox rb_p({AMREX_D_DECL(0.0, 0.0, 0.0)},
+                                    {AMREX_D_DECL(amrex::Real(img.domain_box.length(0)),
+                                                  amrex::Real(img.domain_box.length(1)),
+                                                  amrex::Real(img.domain_box.length(2)))});
+                amrex::Array<int, AMREX_SPACEDIM> is_per_p = {AMREX_D_DECL(1, 1, 1)};
+                img.geom.define(img.domain_box, &rb_p, 0, is_per_p.data());
+                img.mf_phase.define(img.ba, img.dm, 1, 1);
+                const amrex::Real thr_u =
+                    (io_greyscale_threshold >= 0.0)
+                        ? io_greyscale_threshold
+                        : ((main_threshold_val <= 1.0) ? main_threshold_val : 0.5);
+                for (amrex::MFIter mfi(img.mf_phase, amrex::TilingIfNotGPU()); mfi.isValid();
+                     ++mfi) {
+                    const amrex::Box& bx = mfi.tilebox();
+                    const auto pa = img.mf_phase.array(mfi);
+                    const auto ua = gimg.mf_u.const_array(mfi);
+                    amrex::ParallelFor(bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                        pa(i, j, k, 0) = (ua(i, j, k, 0) > thr_u) ? 1 : 0;
+                    });
+                }
+                img.mf_phase.FillBoundary(img.geom.periodicity());
+            } else {
+                img = OpenImpala::loadImage(full_input_path, main_hdf5_dataset, main_threshold_val,
+                                            main_box_size, main_verbose);
+            }
         } catch (const std::exception& e) {
             amrex::Print() << "Error loading data: " << e.what() << std::endl;
             amrex::Abort("Data loading failed.");
@@ -1033,7 +1166,7 @@ int main(int argc, char* argv[]) {
                                main_phase_id, main_solver_str, main_results_path, physics_config,
                                main_filename, provenance_sample_id, provenance_uri, bpx_electrode,
                                main_verbose, (main_write_plotfile != 0), checkpoint_path,
-                               checkpoint_restart);
+                               checkpoint_restart, grey_mf_ptr, cert_enable, cert_cfg);
             } else {
                 amrex::Abort("Unrecognized calculation_method: '" + main_calc_method +
                              "'. Valid options: 'homogenization', 'flow_through'.");

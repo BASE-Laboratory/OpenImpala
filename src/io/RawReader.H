@@ -12,6 +12,7 @@
 
 #include <AMReX_Box.H>
 #include <AMReX_IntVect.H>
+#include <AMReX_MultiFab.H>
 #include <AMReX_iMultiFab.H>
 
 namespace OpenImpala {
@@ -88,6 +89,10 @@ public:
                    amrex::iMultiFab& mf) const;
 
     void threshold(double threshold_value, amrex::iMultiFab& mf) const;
+
+    /** @brief Stream raw voxels collectively into a floating-point MultiFab normalised to [0, 1].
+     */
+    void readGreyscale(amrex::MultiFab& mf, double u_phase0 = 0.0, double u_phase1 = 0.0) const;
 
 private:
     bool validateRawFileMetadata();

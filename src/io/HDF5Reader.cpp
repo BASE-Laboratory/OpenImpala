@@ -445,4 +445,99 @@ void HDF5Reader::threshold(double raw_threshold, amrex::iMultiFab& mf) const {
     threshold(raw_threshold, 1, 0, mf); // Call the flexible version with 1/0
 }
 
+template <typename T_Native>
+void HDF5Reader::readAndScaleFab(H5::DataSet& dataset, double u_phase0, double u_phase1,
+                                 double default_scale, const amrex::Box& box,
+                                 amrex::FArrayBox& fab) const {
+    H5::PredType native_pred_type = H5::PredType::NATIVE_DOUBLE;
+    if constexpr (std::is_same_v<T_Native, uint8_t>) {
+        native_pred_type = H5::PredType::NATIVE_UINT8;
+    } else if constexpr (std::is_same_v<T_Native, int8_t>) {
+        native_pred_type = H5::PredType::NATIVE_INT8;
+    } else if constexpr (std::is_same_v<T_Native, uint16_t>) {
+        native_pred_type = H5::PredType::NATIVE_UINT16;
+    } else if constexpr (std::is_same_v<T_Native, int16_t>) {
+        native_pred_type = H5::PredType::NATIVE_INT16;
+    } else if constexpr (std::is_same_v<T_Native, uint32_t>) {
+        native_pred_type = H5::PredType::NATIVE_UINT32;
+    } else if constexpr (std::is_same_v<T_Native, int32_t>) {
+        native_pred_type = H5::PredType::NATIVE_INT32;
+    } else if constexpr (std::is_same_v<T_Native, float>) {
+        native_pred_type = H5::PredType::NATIVE_FLOAT;
+    } else if constexpr (std::is_same_v<T_Native, double>) {
+        native_pred_type = H5::PredType::NATIVE_DOUBLE;
+    } else {
+        amrex::Abort("readAndScaleFab: Unsupported native type T_Native");
+    }
+
+    amrex::BaseFab<T_Native> temp_fab(box, 1, amrex::The_Pinned_Arena());
+    H5::DataSpace filespace = dataset.getSpace();
+    hsize_t offset[3], count[3];
+    const amrex::IntVect& smallEnd = box.smallEnd();
+    const amrex::IntVect& box_size = box.size();
+    offset[0] = static_cast<hsize_t>(smallEnd[2]);
+    offset[1] = static_cast<hsize_t>(smallEnd[1]);
+    offset[2] = static_cast<hsize_t>(smallEnd[0]);
+    count[0] = static_cast<hsize_t>(box_size[2]);
+    count[1] = static_cast<hsize_t>(box_size[1]);
+    count[2] = static_cast<hsize_t>(box_size[0]);
+    filespace.selectHyperslab(H5S_SELECT_SET, count, offset);
+    hsize_t mem_dims_3d[3] = {count[0], count[1], count[2]};
+    H5::DataSpace memspace(3, mem_dims_3d);
+    dataset.read(temp_fab.dataPtr(), native_pred_type, memspace, filespace);
+
+    amrex::Array4<amrex::Real> const& fab_arr = fab.array();
+    amrex::Array4<const T_Native> const& temp_arr = temp_fab.const_array();
+    const bool explicit_anchors = (std::abs(u_phase1 - u_phase0) > 0.0);
+    const double inv_span =
+        explicit_anchors ? (1.0 / (u_phase1 - u_phase0)) : (1.0 / default_scale);
+    const double base = explicit_anchors ? u_phase0 : 0.0;
+
+    amrex::ParallelFor(box, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+        const double raw = static_cast<double>(temp_arr(i, j, k));
+        const double u = std::clamp((raw - base) * inv_span, 0.0, 1.0);
+        fab_arr(i, j, k, 0) = static_cast<amrex::Real>(u);
+    });
+}
+
+void HDF5Reader::readGreyscale(amrex::MultiFab& mf, double u_phase0, double u_phase1) const {
+    if (!m_is_read) {
+        throw std::runtime_error(
+            "[HDF5Reader::readGreyscale] Cannot read greyscale data, metadata not read.");
+    }
+    try {
+        H5::H5File file(m_filename, H5F_ACC_RDONLY);
+        H5::DataSet dataset = file.openDataSet(m_hdf5dataset);
+
+        for (amrex::MFIter mfi(mf, false); mfi.isValid(); ++mfi) {
+            const amrex::Box& valid_box = mfi.validbox();
+            amrex::FArrayBox& fab = mf[mfi];
+            if (m_native_type == H5::PredType::NATIVE_UINT8) {
+                readAndScaleFab<uint8_t>(dataset, u_phase0, u_phase1, 255.0, valid_box, fab);
+            } else if (m_native_type == H5::PredType::NATIVE_INT8) {
+                readAndScaleFab<int8_t>(dataset, u_phase0, u_phase1, 127.0, valid_box, fab);
+            } else if (m_native_type == H5::PredType::NATIVE_UINT16) {
+                readAndScaleFab<uint16_t>(dataset, u_phase0, u_phase1, 65535.0, valid_box, fab);
+            } else if (m_native_type == H5::PredType::NATIVE_INT16) {
+                readAndScaleFab<int16_t>(dataset, u_phase0, u_phase1, 32767.0, valid_box, fab);
+            } else if (m_native_type == H5::PredType::NATIVE_UINT32) {
+                readAndScaleFab<uint32_t>(dataset, u_phase0, u_phase1, 1.0, valid_box, fab);
+            } else if (m_native_type == H5::PredType::NATIVE_INT32) {
+                readAndScaleFab<int32_t>(dataset, u_phase0, u_phase1, 1.0, valid_box, fab);
+            } else if (m_native_type == H5::PredType::NATIVE_FLOAT) {
+                readAndScaleFab<float>(dataset, u_phase0, u_phase1, 1.0, valid_box, fab);
+            } else if (m_native_type == H5::PredType::NATIVE_DOUBLE) {
+                readAndScaleFab<double>(dataset, u_phase0, u_phase1, 1.0, valid_box, fab);
+            } else {
+                throw std::runtime_error(
+                    "[HDF5Reader::readGreyscale] Unsupported native HDF5 data type.");
+            }
+        }
+        amrex::Gpu::streamSynchronize();
+    } catch (H5::Exception& error) {
+        throw std::runtime_error("[HDF5Reader::readGreyscale] HDF5 Error:\n  " +
+                                 error.getDetailMsg());
+    }
+}
+
 } // namespace OpenImpala

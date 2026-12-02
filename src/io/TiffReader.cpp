@@ -747,4 +747,235 @@ void TiffReader::threshold(double raw_threshold, amrex::iMultiFab& mf) const {
     threshold(raw_threshold, 1, 0, mf);
 }
 
+void TiffReader::readGreyscale(amrex::MultiFab& dest_mf, double u_phase0, double u_phase1) const {
+    if (!m_is_read) {
+        throw std::runtime_error("[TiffReader::readGreyscale] Metadata not read.");
+    }
+    const int bits_per_sample_val = m_bits_per_sample;
+    const size_t bytes_per_sample_calc = (bits_per_sample_val >= 8) ? (bits_per_sample_val / 8) : 1;
+    const size_t bytes_per_pixel = bytes_per_sample_calc * m_samples_per_pixel;
+    const int image_width_const = m_width;
+    const uint16_t fill_order_local = m_fill_order;
+
+    double default_scale = 1.0;
+    if (m_sample_format == SAMPLEFORMAT_UINT) {
+        if (bits_per_sample_val == 8) {
+            default_scale = 255.0;
+        } else if (bits_per_sample_val == 16) {
+            default_scale = 65535.0;
+        }
+    } else if (m_sample_format == SAMPLEFORMAT_INT) {
+        if (bits_per_sample_val == 8) {
+            default_scale = 127.0;
+        } else if (bits_per_sample_val == 16) {
+            default_scale = 32767.0;
+        }
+    }
+    const bool explicit_anchors = (std::abs(u_phase1 - u_phase0) > 0.0);
+    const double inv_span =
+        explicit_anchors ? (1.0 / (u_phase1 - u_phase0)) : (1.0 / default_scale);
+    const double base = explicit_anchors ? u_phase0 : 0.0;
+
+#ifdef AMREX_USE_GPU
+    amrex::MultiFab mf_host(dest_mf.boxArray(), dest_mf.DistributionMap(), dest_mf.nComp(),
+                            dest_mf.nGrow(), amrex::MFInfo().SetArena(amrex::The_Pinned_Arena()));
+    amrex::MultiFab& target_mf = mf_host;
+#else
+    amrex::MultiFab& target_mf = dest_mf;
+#endif
+    target_mf.setVal(0.0);
+
+#ifdef AMREX_USE_OMP
+#pragma omp parallel if (amrex::Gpu::notInLaunchRegion())
+#endif
+    {
+        std::vector<unsigned char> temp_buffer;
+        TiffPtr thread_local_tif_handle = nullptr;
+
+        for (amrex::MFIter mfi(target_mf, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+            amrex::Array4<amrex::Real> fab_arr = target_mf.array(mfi);
+            const amrex::Box& tile_box = mfi.tilebox();
+
+            for (int k_loop_idx = tile_box.smallEnd(2); k_loop_idx <= tile_box.bigEnd(2);
+                 ++k_loop_idx) {
+                tsize_t actual_bytes_per_scanline_for_1bit = 0;
+                TIFF* current_tif_ptr = nullptr;
+                if (m_is_sequence) {
+                    std::string current_filename = generateFilename(
+                        m_base_pattern, m_start_index + k_loop_idx, m_digits, m_suffix);
+                    thread_local_tif_handle =
+                        TiffPtr(TIFFOpen(current_filename.c_str(), "r"), TiffCloser());
+                    if (!thread_local_tif_handle) {
+                        amrex::Abort("[TiffReader] Seq: Failed to open: " + current_filename);
+                    }
+                    current_tif_ptr = thread_local_tif_handle.get();
+                } else {
+                    thread_local_tif_handle =
+                        TiffPtr(TIFFOpen(m_filename.c_str(), "r"), TiffCloser());
+                    if (!thread_local_tif_handle) {
+                        amrex::Abort("[TiffReader] Stack: Failed to open: " + m_filename);
+                    }
+                    current_tif_ptr = thread_local_tif_handle.get();
+                    if (TIFFCurrentDirectory(current_tif_ptr) != static_cast<tdir_t>(k_loop_idx)) {
+                        if (!TIFFSetDirectory(current_tif_ptr, static_cast<tdir_t>(k_loop_idx))) {
+                            amrex::Abort("[TiffReader] Stack: Failed to set dir " +
+                                         std::to_string(k_loop_idx));
+                        }
+                    }
+                }
+
+                if (bits_per_sample_val == 1) {
+                    actual_bytes_per_scanline_for_1bit = TIFFScanlineSize(current_tif_ptr);
+                }
+
+                if (TIFFIsTiled(current_tif_ptr)) {
+                    uint32_t tile_w = 0, tile_h = 0;
+                    TIFFGetField(current_tif_ptr, TIFFTAG_TILEWIDTH, &tile_w);
+                    TIFFGetField(current_tif_ptr, TIFFTAG_TILELENGTH, &tile_h);
+                    tsize_t tile_buf_size = TIFFTileSize(current_tif_ptr);
+                    if (tile_w == 0 || tile_h == 0 || tile_buf_size <= 0) {
+                        amrex::Abort("Invalid tile params.");
+                    }
+                    if (temp_buffer.size() < static_cast<size_t>(tile_buf_size)) {
+                        temp_buffer.resize(static_cast<size_t>(tile_buf_size));
+                    }
+                    const int tile_width_int = static_cast<int>(tile_w);
+                    const int tile_height_int = static_cast<int>(tile_h);
+                    const int tx_min = tile_box.smallEnd(0) / tile_width_int;
+                    const int tx_max = tile_box.bigEnd(0) / tile_width_int;
+                    const int ty_min = tile_box.smallEnd(1) / tile_height_int;
+                    const int ty_max = tile_box.bigEnd(1) / tile_height_int;
+
+                    for (int ty = ty_min; ty <= ty_max; ++ty) {
+                        for (int tx = tx_min; tx <= tx_max; ++tx) {
+                            const int chk_ox = tx * tile_width_int;
+                            const int chk_oy = ty * tile_height_int;
+                            amrex::Box chk_box(amrex::IntVect(chk_ox, chk_oy, k_loop_idx),
+                                               amrex::IntVect(chk_ox + tile_width_int - 1,
+                                                              chk_oy + tile_height_int - 1,
+                                                              k_loop_idx));
+                            amrex::Box insect = tile_box & chk_box;
+                            if (insect.ok()) {
+                                ttile_t tile_idx =
+                                    TIFFComputeTile(current_tif_ptr, chk_ox, chk_oy, 0, 0);
+                                tsize_t bytes_rd = TIFFReadEncodedTile(
+                                    current_tif_ptr, tile_idx, temp_buffer.data(), tile_buf_size);
+                                if (bytes_rd < 0) {
+                                    amrex::Abort("Error reading tile " + std::to_string(tile_idx));
+                                }
+                                amrex::LoopOnCpu(insect, [&](int i, int j, int k_fab) {
+                                    double val_dbl = 0.0;
+                                    if (bits_per_sample_val == 1) {
+                                        const size_t lin_i =
+                                            static_cast<size_t>(j - chk_oy) * tile_width_int +
+                                            static_cast<size_t>(i - chk_ox);
+                                        const size_t byte_i = lin_i / 8;
+                                        const int bit_i = static_cast<int>(lin_i % 8);
+                                        if (byte_i < static_cast<size_t>(bytes_rd)) {
+                                            const unsigned char p_byte = temp_buffer[byte_i];
+                                            const int bit_v =
+                                                (fill_order_local == FILLORDER_MSB2LSB)
+                                                    ? ((p_byte >> (7 - bit_i)) & 1)
+                                                    : ((p_byte >> bit_i) & 1);
+                                            val_dbl = static_cast<double>(bit_v);
+                                        }
+                                    } else {
+                                        const size_t off =
+                                            (static_cast<size_t>(j - chk_oy) * tile_width_int +
+                                             static_cast<size_t>(i - chk_ox)) *
+                                            bytes_per_pixel;
+                                        if (off + bytes_per_sample_calc <=
+                                            static_cast<size_t>(bytes_rd)) {
+                                            val_dbl = interpretBytesAsDouble(
+                                                temp_buffer.data() + off, bits_per_sample_val,
+                                                m_sample_format);
+                                        }
+                                    }
+                                    fab_arr(i, j, k_fab, 0) = static_cast<amrex::Real>(
+                                        std::clamp((val_dbl - base) * inv_span, 0.0, 1.0));
+                                });
+                            }
+                        }
+                    }
+                } else {
+                    uint32_t rps = 0;
+                    const uint32_t cur_h32 = static_cast<uint32_t>(m_height);
+                    TIFFGetFieldDefaulted(current_tif_ptr, TIFFTAG_ROWSPERSTRIP, &rps);
+                    tsize_t strip_buf_size = TIFFStripSize(current_tif_ptr);
+                    if (rps == 0 || rps > cur_h32) {
+                        rps = cur_h32;
+                    }
+                    if (strip_buf_size <= 0) {
+                        amrex::Abort("Invalid strip buffer size.");
+                    }
+                    if (temp_buffer.size() < static_cast<size_t>(strip_buf_size)) {
+                        temp_buffer.resize(static_cast<size_t>(strip_buf_size));
+                    }
+                    tstrip_t first_strip =
+                        TIFFComputeStrip(current_tif_ptr, tile_box.smallEnd(1), 0);
+                    tstrip_t last_strip = TIFFComputeStrip(current_tif_ptr, tile_box.bigEnd(1), 0);
+
+                    for (tstrip_t strip_num = first_strip; strip_num <= last_strip; ++strip_num) {
+                        const uint32_t strip_oy_uint = strip_num * rps;
+                        const int strip_oy_img = static_cast<int>(strip_oy_uint);
+                        const uint32_t rows_this_strip = std::min(rps, cur_h32 - strip_oy_uint);
+                        if (rows_this_strip == 0) {
+                            continue;
+                        }
+                        const int strip_h_px = static_cast<int>(rows_this_strip);
+                        amrex::Box strip_box_img(amrex::IntVect(0, strip_oy_img, k_loop_idx),
+                                                 amrex::IntVect(image_width_const - 1,
+                                                                strip_oy_img + strip_h_px - 1,
+                                                                k_loop_idx));
+                        amrex::Box insect = tile_box & strip_box_img;
+                        if (insect.ok()) {
+                            tsize_t bytes_rd = TIFFReadEncodedStrip(
+                                current_tif_ptr, strip_num, temp_buffer.data(), strip_buf_size);
+                            if (bytes_rd < 0) {
+                                amrex::Abort("Error reading strip " + std::to_string(strip_num));
+                            }
+                            amrex::LoopOnCpu(insect, [&](int i, int j, int k_fab) {
+                                double val_dbl = 0.0;
+                                if (bits_per_sample_val == 1) {
+                                    const size_t byte_i =
+                                        static_cast<size_t>(j - strip_oy_img) *
+                                            static_cast<size_t>(
+                                                actual_bytes_per_scanline_for_1bit) +
+                                        static_cast<size_t>(i / 8);
+                                    const int bit_i = i % 8;
+                                    if (byte_i < static_cast<size_t>(bytes_rd)) {
+                                        const unsigned char p_byte = temp_buffer[byte_i];
+                                        const int bit_v = (fill_order_local == FILLORDER_MSB2LSB)
+                                                              ? ((p_byte >> (7 - bit_i)) & 1)
+                                                              : ((p_byte >> bit_i) & 1);
+                                        val_dbl = static_cast<double>(bit_v);
+                                    }
+                                } else {
+                                    const size_t off =
+                                        (static_cast<size_t>(j - strip_oy_img) * image_width_const +
+                                         static_cast<size_t>(i)) *
+                                        bytes_per_pixel;
+                                    if (off + bytes_per_sample_calc <=
+                                        static_cast<size_t>(bytes_rd)) {
+                                        val_dbl = interpretBytesAsDouble(temp_buffer.data() + off,
+                                                                         bits_per_sample_val,
+                                                                         m_sample_format);
+                                    }
+                                }
+                                fab_arr(i, j, k_fab, 0) = static_cast<amrex::Real>(
+                                    std::clamp((val_dbl - base) * inv_span, 0.0, 1.0));
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+#ifdef AMREX_USE_GPU
+    amrex::Copy(dest_mf, mf_host, 0, 0, dest_mf.nComp(), dest_mf.nGrow());
+    amrex::Gpu::streamSynchronize();
+#endif
+    amrex::ParallelDescriptor::Barrier("TiffReader::readGreyscale");
+}
+
 } // namespace OpenImpala

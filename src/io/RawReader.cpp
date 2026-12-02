@@ -569,4 +569,196 @@ void RawReader::threshold(double threshold_value, amrex::iMultiFab& mf) const {
     threshold(threshold_value, 1, 0, mf);
 }
 
+void RawReader::readGreyscale(amrex::MultiFab& mf, double u_phase0, double u_phase1) const {
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(
+        m_is_read, "[RawReader::readGreyscale] Cannot read, metadata not validated.");
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(
+        mf.nComp() >= 1, "[RawReader::readGreyscale] Output MultiFab must have >= 1 component.");
+
+    const size_t bytes_per_voxel = getBytesPerVoxel();
+    AMREX_ALWAYS_ASSERT(bytes_per_voxel > 0);
+    const bool swap_bytes = needsByteSwap();
+    const RawDataType current_dtype = m_data_type;
+    const amrex::Box file_domain(amrex::IntVect(0, 0, 0),
+                                 amrex::IntVect(m_width - 1, m_height - 1, m_depth - 1));
+
+    double default_scale = 1.0;
+    if (current_dtype == RawDataType::UINT8) {
+        default_scale = 255.0;
+    } else if (current_dtype == RawDataType::INT8) {
+        default_scale = 127.0;
+    } else if (current_dtype == RawDataType::UINT16_LE || current_dtype == RawDataType::UINT16_BE) {
+        default_scale = 65535.0;
+    } else if (current_dtype == RawDataType::INT16_LE || current_dtype == RawDataType::INT16_BE) {
+        default_scale = 32767.0;
+    }
+    const bool explicit_anchors = (std::abs(u_phase1 - u_phase0) > 0.0);
+    const double inv_span =
+        explicit_anchors ? (1.0 / (u_phase1 - u_phase0)) : (1.0 / default_scale);
+    const double base = explicit_anchors ? u_phase0 : 0.0;
+
+#ifdef AMREX_USE_GPU
+    amrex::MultiFab mf_host(mf.boxArray(), mf.DistributionMap(), mf.nComp(), mf.nGrow(),
+                            amrex::MFInfo().SetArena(amrex::The_Pinned_Arena()));
+    amrex::MultiFab& target = mf_host;
+#else
+    amrex::MultiFab& target = mf;
+#endif
+    target.setVal(0.0);
+
+    struct RealPatchSlab {
+        amrex::FArrayBox* fab = nullptr;
+        amrex::Box box;
+    };
+
+    constexpr long long max_slab_voxels = 64LL * 1024LL * 1024LL;
+    std::vector<RealPatchSlab> slabs;
+    for (amrex::MFIter mfi(target, false); mfi.isValid(); ++mfi) {
+        const amrex::Box overlap = mfi.validbox() & file_domain;
+        if (!overlap.ok()) {
+            continue;
+        }
+        const long long xy_pts =
+            static_cast<long long>(overlap.length(0)) * static_cast<long long>(overlap.length(1));
+        const int z_step = static_cast<int>(std::max(
+            1LL, std::min<long long>(overlap.length(2), max_slab_voxels / std::max(1LL, xy_pts))));
+        for (int z0 = overlap.smallEnd(2); z0 <= overlap.bigEnd(2); z0 += z_step) {
+            const int z1 = std::min(overlap.bigEnd(2), z0 + z_step - 1);
+            amrex::Box sb = overlap;
+            sb.setSmall(2, z0);
+            sb.setBig(2, z1);
+            slabs.push_back(RealPatchSlab{&target[mfi], sb});
+        }
+    }
+
+    auto fill_slab_from_buffer = [&](amrex::FArrayBox& fab, const amrex::Box& sb,
+                                     const std::vector<ByteType>& buf) {
+        const int lo_x = sb.smallEnd(0);
+        const int lo_y = sb.smallEnd(1);
+        const int lo_z = sb.smallEnd(2);
+        const size_t nx_s = static_cast<size_t>(sb.length(0));
+        const size_t ny_s = static_cast<size_t>(sb.length(1));
+        const ByteType* buf_ptr = buf.data();
+        amrex::LoopOnCpu(sb, [&](int i, int j, int k) {
+            const size_t local_idx =
+                (static_cast<size_t>(k - lo_z) * ny_s + static_cast<size_t>(j - lo_y)) * nx_s +
+                static_cast<size_t>(i - lo_x);
+            const double val = decodeVoxelAsDouble(buf_ptr + local_idx * bytes_per_voxel,
+                                                   current_dtype, swap_bytes);
+            fab(amrex::IntVect(i, j, k), 0) =
+                static_cast<amrex::Real>(std::clamp((val - base) * inv_span, 0.0, 1.0));
+        });
+    };
+
+#ifdef BL_USE_MPI
+    MPI_Comm comm = amrex::ParallelContext::CommunicatorSub();
+    MPI_File fh = MPI_FILE_NULL; // NOLINT(bugprone-casting-through-void)
+    const int open_rc = MPI_File_open(comm, m_filename.c_str(), MPI_MODE_RDONLY, MPI_INFO_NULL,
+                                      &fh); // NOLINT(bugprone-casting-through-void)
+    if (open_rc != MPI_SUCCESS) {
+        amrex::Abort("[RawReader::readGreyscale] MPI_File_open failed on '" + m_filename + "'.");
+    }
+
+    MPI_Datatype voxel_mpi_type = MPI_DATATYPE_NULL; // NOLINT(bugprone-casting-through-void)
+    MPI_Type_contiguous(static_cast<int>(bytes_per_voxel), MPI_BYTE,
+                        &voxel_mpi_type); // NOLINT(bugprone-casting-through-void)
+    MPI_Type_commit(&voxel_mpi_type);
+
+    const int local_slabs = static_cast<int>(slabs.size());
+    int max_slabs = local_slabs;
+    amrex::ParallelAllReduce::Max(max_slabs, comm);
+
+    const int full_sizes_zyx[3] = {m_depth, m_height, m_width};
+    std::vector<ByteType> slab_bytes;
+    ByteType dummy_byte = 0;
+
+    for (int s = 0; s < max_slabs; ++s) {
+        MPI_Datatype view_type = MPI_DATATYPE_NULL; // NOLINT(bugprone-casting-through-void)
+        if (s < local_slabs) {
+            const amrex::Box& sb = slabs[static_cast<size_t>(s)].box;
+            const int subsizes_zyx[3] = {sb.length(2), sb.length(1), sb.length(0)};
+            const int starts_zyx[3] = {sb.smallEnd(2), sb.smallEnd(1), sb.smallEnd(0)};
+            const int n_vox = static_cast<int>(sb.numPts());
+
+            MPI_Type_create_subarray(3, full_sizes_zyx, subsizes_zyx, starts_zyx, MPI_ORDER_C,
+                                     voxel_mpi_type, &view_type);
+            MPI_Type_commit(&view_type);
+            MPI_File_set_view(fh, 0, voxel_mpi_type, view_type, "native",
+                              MPI_INFO_NULL); // NOLINT(bugprone-casting-through-void)
+
+            slab_bytes.resize(static_cast<size_t>(n_vox) * bytes_per_voxel);
+            const int read_rc =
+                MPI_File_read_all(fh, slab_bytes.data(), n_vox, voxel_mpi_type, MPI_STATUS_IGNORE);
+            MPI_Type_free(&view_type);
+            if (read_rc != MPI_SUCCESS) {
+                MPI_Type_free(&voxel_mpi_type);
+                MPI_File_close(&fh);
+                amrex::Abort("[RawReader::readGreyscale] MPI_File_read_all failed on '" +
+                             m_filename + "'.");
+            }
+            fill_slab_from_buffer(*slabs[static_cast<size_t>(s)].fab, sb, slab_bytes);
+        } else {
+            const int dummy_subsizes[3] = {1, 1, 1};
+            const int dummy_starts[3] = {0, 0, 0};
+            MPI_Type_create_subarray(3, full_sizes_zyx, dummy_subsizes, dummy_starts, MPI_ORDER_C,
+                                     voxel_mpi_type, &view_type);
+            MPI_Type_commit(&view_type);
+            MPI_File_set_view(fh, 0, voxel_mpi_type, view_type, "native",
+                              MPI_INFO_NULL); // NOLINT(bugprone-casting-through-void)
+            const int read_rc =
+                MPI_File_read_all(fh, &dummy_byte, 0, voxel_mpi_type, MPI_STATUS_IGNORE);
+            MPI_Type_free(&view_type);
+            if (read_rc != MPI_SUCCESS) {
+                MPI_Type_free(&voxel_mpi_type);
+                MPI_File_close(&fh);
+                amrex::Abort("[RawReader::readGreyscale] MPI_File_read_all failed on idle rank.");
+            }
+        }
+    }
+
+    MPI_Type_free(&voxel_mpi_type);
+    MPI_File_close(&fh);
+#else
+    if (!slabs.empty()) {
+        std::ifstream ifs(m_filename, std::ios::binary);
+        if (!ifs.is_open()) {
+            amrex::Abort("[RawReader::readGreyscale] Failed to open '" + m_filename + "'.");
+        }
+        const size_t plane_voxels = static_cast<size_t>(m_width) * static_cast<size_t>(m_height);
+        std::vector<ByteType> slab_bytes;
+        for (const auto& slab : slabs) {
+            const amrex::Box& sb = slab.box;
+            const size_t nx_s = static_cast<size_t>(sb.length(0));
+            const size_t ny_s = static_cast<size_t>(sb.length(1));
+            const size_t row_bytes = nx_s * bytes_per_voxel;
+            slab_bytes.resize(static_cast<size_t>(sb.numPts()) * bytes_per_voxel);
+            for (int k = sb.smallEnd(2); k <= sb.bigEnd(2); ++k) {
+                for (int j = sb.smallEnd(1); j <= sb.bigEnd(1); ++j) {
+                    const size_t file_vox_off =
+                        static_cast<size_t>(k) * plane_voxels +
+                        static_cast<size_t>(j) * static_cast<size_t>(m_width) +
+                        static_cast<size_t>(sb.smallEnd(0));
+                    const size_t dst_row_off = (static_cast<size_t>(k - sb.smallEnd(2)) * ny_s +
+                                                static_cast<size_t>(j - sb.smallEnd(1))) *
+                                               row_bytes;
+                    ifs.seekg(static_cast<std::streamoff>(file_vox_off * bytes_per_voxel),
+                              std::ios::beg);
+                    if (!ifs.read(reinterpret_cast<char*>(slab_bytes.data() + dst_row_off),
+                                  static_cast<std::streamsize>(row_bytes))) {
+                        amrex::Abort("[RawReader::readGreyscale] Failed reading slab from '" +
+                                     m_filename + "'.");
+                    }
+                }
+            }
+            fill_slab_from_buffer(*slab.fab, sb, slab_bytes);
+        }
+    }
+#endif
+
+#ifdef AMREX_USE_GPU
+    amrex::Copy(mf, mf_host, 0, 0, mf.nComp(), mf.nGrow());
+    amrex::Gpu::streamSynchronize();
+#endif
+}
+
 } // namespace OpenImpala

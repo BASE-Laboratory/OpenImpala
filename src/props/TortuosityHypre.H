@@ -84,6 +84,31 @@ public:
                     const std::map<int, amrex::Real>& phase_coeffs = {},
                     std::optional<BCType> bc_inlet_outlet = std::nullopt);
 
+    /** @brief Construct a HYPRE tortuosity solver directly from a continuous diffusivity MultiFab.
+     */
+    TortuosityHypre(const amrex::Geometry& geom, const amrex::BoxArray& ba,
+                    const amrex::DistributionMapping& dm,
+                    const amrex::MultiFab& mf_diff_coeff_input, const OpenImpala::Direction dir,
+                    const SolverType solvertype, const std::string& resultspath = ".",
+                    const amrex::Real vlo = 0.0, const amrex::Real vhi = 1.0, int verbose = 0,
+                    bool write_plotfile = false, const PrecondType precond_type = PrecondType::PFMG,
+                    std::optional<BCType> bc_inlet_outlet = BCType::DirichletHalfCellFace,
+                    bool all_positive_active = true);
+
+    /** @brief Update the continuous diffusivity field and re-assemble the HYPRE linear system. */
+    void setDiffCoeffField(const amrex::MultiFab& mf_dc, bool warm_start = true,
+                           bool all_positive_active = true);
+
+    void setWarmStart(bool enable) {
+        m_warm_start = enable;
+    }
+    bool getWarmStart() const {
+        return m_warm_start;
+    }
+    const amrex::MultiFab& getDiffCoeffField() const {
+        return m_mf_diff_coeff;
+    }
+
     /** Destructor. Base class handles HYPRE resource cleanup. */
     virtual ~TortuosityHypre() override = default;
 
@@ -174,6 +199,7 @@ public:
 
     // --- Implementation methods (public for CUDA __device__ lambda compatibility) ---
     bool solve();
+    void extractSolutionFromHypre();
     void setupMatrixEquation();
     void initializeDiffCoeff();
     amrex::iMultiFab buildTraversableMask();
@@ -235,6 +261,10 @@ private:
     // Interior plane flux profile (one entry per inter-cell face along flow direction)
     std::vector<amrex::Real> m_plane_fluxes;
     amrex::Real m_plane_flux_max_dev = 0.0; ///< max |F_i - F_mean| / |F_mean|
+
+    bool m_warm_start = false;
+    bool m_has_valid_solution = false;
+    bool m_all_cells_active = false;
 
     // HYPRE Data Structures are in base class (m_grid, m_stencil, m_A, m_b, m_x)
 };

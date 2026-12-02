@@ -669,3 +669,60 @@ TEST_CASE("ResultsJSON serializes per-direction flux_stats and active SSA", "[Re
     CHECK(ms["active_specific_surface_area_raw"].get<double>() == Approx(0.084));
     CHECK(ms["active_ssa_direction"].get<std::string>() == "X");
 }
+
+// ============================================================================
+// v5.3.0: Certified greyscale bounds & segmented point estimate
+// ============================================================================
+TEST_CASE("ResultsJSON serializes certified_bounds and segmented_point_estimate",
+          "[ResultsJSON][v530]") {
+    ResultsJSON writer;
+    writer.setPhysicsConfig(makeConfig("diffusion"));
+    writer.setVolumeFraction(0.28);
+    writer.addDirectionResult("Z", 0.14);
+
+    ResultsJSON::CertifiedBoundsJSONData cb;
+    cb.j_lower = 0.0;
+    cb.j_upper = 0.215;
+    cb.primal_lower = 0.0;
+    cb.primal_upper = 0.208;
+    cb.phi_min = 0.24;
+    cb.phi_max = 0.32;
+    cb.tau_lower = 0.24 / 0.215;
+    cb.tau_upper_finite = false;
+    cb.dual_gap_rel_lower = 0.0;
+    cb.dual_gap_rel_upper = 0.008;
+    cb.solver_slack_lower = 0.0;
+    cb.solver_slack_upper = 1.2e-11;
+    cb.eps = 0.05;
+    cb.sigma_ratio = 0.0;
+    cb.refinement = 2;
+    cb.psf_sigma_fine = 1.5;
+    cb.fine_nx = 64;
+    cb.fine_ny = 64;
+    cb.fine_nz = 64;
+    cb.coarse_nx = 32;
+    cb.coarse_ny = 32;
+    cb.coarse_nz = 32;
+    cb.fista_iters_lower = 1;
+    cb.fista_iters_upper = 40;
+    writer.setDirectionCertifiedBounds("Z", cb);
+
+    auto j = writer.buildJSON();
+    const auto& z_res = j["openimpala"]["results"]["Z"];
+    REQUIRE(z_res.contains("segmented_point_estimate"));
+    CHECK(z_res["segmented_point_estimate"]["Deff_ratio"].get<double>() == Approx(0.14));
+    CHECK(z_res["segmented_point_estimate"]["tortuosity"].get<double>() == Approx(0.28 / 0.14));
+
+    REQUIRE(z_res.contains("certified_bounds"));
+    const auto& cobj = z_res["certified_bounds"];
+    CHECK(cobj["J_lower"].get<double>() == Approx(0.0));
+    CHECK(cobj["J_upper"].get<double>() == Approx(0.215));
+    CHECK(cobj["phi_bounds"][0].get<double>() == Approx(0.24));
+    CHECK(cobj["phi_bounds"][1].get<double>() == Approx(0.32));
+    CHECK(cobj["tortuosity_interval"][0].get<double>() == Approx(0.24 / 0.215));
+    CHECK(cobj["tortuosity_interval"][1].is_null());
+    CHECK(cobj["eps"].get<double>() == Approx(0.05));
+    CHECK(cobj["refinement"].get<int>() == 2);
+    CHECK(cobj["fine_grid"][0].get<int>() == 64);
+    CHECK(cobj["coarse_grid"][0].get<int>() == 32);
+}

@@ -11,6 +11,7 @@
 
 #include <AMReX_REAL.H>
 #include <AMReX_Box.H>
+#include <AMReX_MultiFab.H>
 #include <AMReX_iMultiFab.H> // Now central
 
 // --- HDF5 C++ API Include ---
@@ -160,6 +161,14 @@ public:
     }
 
 
+    /**
+     * @brief Reads 3D data chunk-by-chunk into a floating-point MultiFab normalised to [0, 1].
+     *
+     * When @p u_phase0 != @p u_phase1, maps (raw - u_phase0) / (u_phase1 - u_phase0) clamped to
+     * [0, 1]. Otherwise auto-scales uint8 by 255, uint16 by 65535, and float/double directly.
+     */
+    void readGreyscale(amrex::MultiFab& mf, double u_phase0 = 0.0, double u_phase1 = 0.0) const;
+
     // --- Implementation methods (public for CUDA __device__ lambda compatibility) ---
     // Template function to read a hyperslab and apply thresholding
     // Needed because the native type read from file varies.
@@ -167,6 +176,10 @@ public:
     void readAndThresholdFab(H5::DataSet& dataset, double raw_threshold, int value_if_true,
                              int value_if_false, const amrex::Box& box,
                              amrex::IArrayBox& fab) const;
+
+    template <typename T_Native>
+    void readAndScaleFab(H5::DataSet& dataset, double u_phase0, double u_phase1,
+                         double default_scale, const amrex::Box& box, amrex::FArrayBox& fab) const;
 
 private:
     /**

@@ -159,6 +159,19 @@ void HypreStructSolver::createMatrixAndVectors() {
 
     HYPRE_Int ierr = 0;
 
+    if (m_x != nullptr) {
+        HYPRE_StructVectorDestroy(m_x);
+        m_x = nullptr;
+    }
+    if (m_b != nullptr) {
+        HYPRE_StructVectorDestroy(m_b);
+        m_b = nullptr;
+    }
+    if (m_A != nullptr) {
+        HYPRE_StructMatrixDestroy(m_A);
+        m_A = nullptr;
+    }
+
     ierr = HYPRE_StructMatrixCreate(amrex::ParallelDescriptor::Communicator(), m_grid, m_stencil,
                                     &m_A);
     HYPRE_CHECK(ierr);

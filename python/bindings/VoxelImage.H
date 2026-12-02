@@ -230,6 +230,76 @@ imultifab_to_numpy(const amrex::iMultiFab& mf, const amrex::Geometry& geom, int 
     return out;
 }
 
+/** @brief Scatter a C-contiguous (nz, ny, nx) float64 NumPy array into an AMReX MultiFab. */
+inline void numpy_to_multifab(
+    const pybind11::array_t<double, pybind11::array::c_style | pybind11::array::forcecast>& arr,
+    amrex::MultiFab& mf, const amrex::Geometry& geom, int comp = 0) {
+    auto buf = arr.request();
+    if (buf.ndim != 3) {
+        throw std::invalid_argument("Expected a 3-D NumPy array of shape (nz, ny, nx).");
+    }
+    const amrex::Box& domain = geom.Domain();
+    const int lo_x = domain.smallEnd(0);
+    const int lo_y = domain.smallEnd(1);
+    const int lo_z = domain.smallEnd(2);
+    const int nx = domain.length(0);
+    const int ny = domain.length(1);
+    const int nz = domain.length(2);
+    if (buf.shape[0] != nz || buf.shape[1] != ny || buf.shape[2] != nx) {
+        throw std::invalid_argument("NumPy array shape does not match AMReX domain (nz, ny, nx).");
+    }
+    const auto* host_src = static_cast<const double*>(buf.ptr);
+
+    for (amrex::MFIter mfi(mf, false); mfi.isValid(); ++mfi) {
+        const amrex::Box bx = mfi.validbox() & domain;
+        if (!bx.ok()) {
+            continue;
+        }
+        const auto lo = amrex::lbound(bx);
+        const int bx_nx = bx.length(0);
+        const int bx_ny = bx.length(1);
+        const int bx_nz = bx.length(2);
+        const std::size_t bx_pts = static_cast<std::size_t>(bx.numPts());
+        std::vector<amrex::Real> h_tmp(bx_pts);
+        for (int k = 0; k < bx_nz; ++k) {
+            for (int j = 0; j < bx_ny; ++j) {
+                const std::size_t dst_row =
+                    (static_cast<std::size_t>(k) * static_cast<std::size_t>(bx_ny) +
+                     static_cast<std::size_t>(j)) *
+                    static_cast<std::size_t>(bx_nx);
+                const std::size_t src_row =
+                    (static_cast<std::size_t>(lo.z + k - lo_z) * static_cast<std::size_t>(ny) +
+                     static_cast<std::size_t>(lo.y + j - lo_y)) *
+                        static_cast<std::size_t>(nx) +
+                    static_cast<std::size_t>(lo.x - lo_x);
+                for (int i = 0; i < bx_nx; ++i) {
+                    h_tmp[dst_row + static_cast<std::size_t>(i)] =
+                        static_cast<amrex::Real>(host_src[src_row + static_cast<std::size_t>(i)]);
+                }
+            }
+        }
+#ifdef AMREX_USE_GPU
+        amrex::Gpu::DeviceVector<amrex::Real> d_tmp(bx_pts);
+        amrex::Gpu::copy(amrex::Gpu::hostToDevice, h_tmp.begin(), h_tmp.end(), d_tmp.begin());
+        const amrex::Real* src_ptr = d_tmp.data();
+#else
+        const amrex::Real* src_ptr = h_tmp.data();
+#endif
+        const auto dst = mf.array(mfi, comp);
+        amrex::ParallelFor(bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+            const std::size_t lin =
+                (static_cast<std::size_t>(k - lo.z) * static_cast<std::size_t>(bx_ny) +
+                 static_cast<std::size_t>(j - lo.y)) *
+                    static_cast<std::size_t>(bx_nx) +
+                static_cast<std::size_t>(i - lo.x);
+            dst(i, j, k) = src_ptr[lin];
+        });
+#ifdef AMREX_USE_GPU
+        amrex::Gpu::streamSynchronize();
+#endif
+    }
+}
+
 } // namespace OpenImpala
 
 #endif // OPENIMPALA_VOXEL_IMAGE_H

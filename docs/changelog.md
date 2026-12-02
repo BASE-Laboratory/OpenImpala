@@ -1,5 +1,18 @@
 # Changelog
 
+## v5.3.0 (2026-12-01)
+
+Continuous fill-fraction transport, half-cell outer-face Dirichlet boundary
+conditions, and rigorous greyscale certified bounds (`[J^-, J^+]`) across C++,
+MPI, and Python.
+
+- **Half-cell outer-face & cell-centre Dirichlet boundary conditions** — `BCType::DirichletHalfCellFace` (`bc_mode="half_cell_face"`) places Dirichlet electrodes on the outer domain faces ($z = 0$ and $z = L_z$) via half-cell conductance $2 D_i / \Delta x^2$, eliminating the $(N-1)/N$ boundary-layer finite-size offset so uniform, Reuss series-slab, and Voigt parallel-column benchmarks hold to machine precision at any $N$ alongside ghost-cell solvers (`TauFactor`, variational Reuss/Voigt energy principles); `BCType::DirichletCellCenter` (`bc_mode="cell_center"` / default `"external"`) preserves legacy cell-centre pinning, and `scripts/verify_tomomaths_twins.py` provides standalone binary twin cross-validation
+- **Continuous diffusivity `amrex::MultiFab` & warm-started solvers** — `TortuositySolverBase`, `TortuosityMLMG`, and `TortuosityHypre` gain phase-free continuous diffusivity `MultiFab` constructors, `setDiffCoeffField(..., warm_start=true)` coefficient updates, and potential warm-starting across `float64`, `float32`, and `mixed` `MLMG` V-cycles as well as `HYPRE_StructVector` solves without leaking HYPRE handles
+- **Scalable greyscale certified bounds (`CertifiedBoundsSolver` & `openimpala.certify_bounds`)** — `VariationalNetworkObjective`, `SeparableBlurBinOperator`, and `CertifiedBoundsSolver` compute guaranteed lower and upper effective diffusivity intervals $[J^-(u,\varepsilon),\, J^+(u,\varepsilon)]$ over all fine-grid microstructures $\chi \in \{0,1\}^n$ satisfying $\|A\chi - u\|_\infty \le \varepsilon$ via adaptive-restart FISTA on the exact separable forward/adjoint blur-and-bin operator (`mode="reflect"`, `truncate=4.0`), distributed reduced-subspace non-negative L-BFGS-B polytope projection, 4-stage homotopy exact dual certificates with a posteriori DMP / 1D Poincaré linear-solve residual slack corrections, and forced-conducting binary network certification when `sigma_ratio == 0`; `openimpala.certify_bounds()` exposes both compiled C++/MPI and zero-extra-dependency pure-Python (`numpy` + `scipy`) backends
+- **Distributed greyscale I/O & `ResultsJSON` `"certified_bounds"` schema** — `HDF5Reader`, `TiffReader`, `RawReader`, and `ImageLoader` add distributed `readGreyscale(amrex::MultiFab&, u_phase0, u_phase1)` readers, `Diffusion` supports `io.is_greyscale` and `cert.*` `ParmParse` certification parameters, and `ResultsJSON.H` emits `"segmented_point_estimate"` alongside `"certified_bounds"` (`deff_over_d0_lower/upper`, `tau_lower/upper`, `eps`, `sigma_ratio`, `refinement`, `psf_sigma_fine`, `fista_iters_*`, `inner_residual_max`, and `certificate`)
+
+See the [v5.3.0 release notes](https://github.com/BASE-Laboratory/OpenImpala/releases/tag/v5.3.0).
+
 ## v5.2.0 (2026-11-26)
 
 Local 3D diffusive flux fields, electrochemically active interfacial surface area,

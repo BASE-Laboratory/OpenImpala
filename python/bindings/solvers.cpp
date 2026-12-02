@@ -26,6 +26,7 @@
 #include <AMReX_PlotFileUtil.H>
 #include <AMReX_iMultiFab.H>
 
+#include "CertifiedBounds.H"
 #include "DeffTensor.H"
 #include "EffectiveDiffusivityHypre.H"
 #include "EffectiveDiffusivityMLMG.H"
@@ -538,4 +539,179 @@ void init_solvers(py::module_& m) {
           py::arg("mlmg_precision") = OpenImpala::MLMGPrecision::Float64,
           "Solve the 3 periodic homogenization cell problems and assemble the 3x3 effective "
           "diffusivity tensor D_eff (in X=0, Y=1, Z=2 order).");
+
+    m.def(
+        "eval_variational_endpoint",
+        [](const py::array_t<double, py::array::c_style | py::array::forcecast>& theta_zyx,
+           const std::string& endpoint, OpenImpala::Direction dir, amrex::Real s1, amrex::Real s2,
+           amrex::Real inner_tol, int inner_maxiter, bool use_hypre, int max_grid_size) {
+            auto buf = theta_zyx.request();
+            if (buf.ndim != 3) {
+                throw std::invalid_argument("theta_zyx must be a 3-D array (nz, ny, nx).");
+            }
+            const int nz = static_cast<int>(buf.shape[0]);
+            const int ny = static_cast<int>(buf.shape[1]);
+            const int nx = static_cast<int>(buf.shape[2]);
+            amrex::Box domain(amrex::IntVect(0, 0, 0), amrex::IntVect(nx - 1, ny - 1, nz - 1));
+            amrex::RealBox rb(
+                {AMREX_D_DECL(0.0, 0.0, 0.0)},
+                {AMREX_D_DECL(static_cast<amrex::Real>(nx), static_cast<amrex::Real>(ny),
+                              static_cast<amrex::Real>(nz))});
+            amrex::Array<int, AMREX_SPACEDIM> is_per{AMREX_D_DECL(0, 0, 0)};
+            amrex::Geometry geom(domain, &rb, amrex::CoordSys::cartesian, is_per.data());
+            amrex::BoxArray ba(domain);
+            ba.maxSize(std::max(4, max_grid_size));
+            amrex::DistributionMapping dm(ba);
+
+            amrex::MultiFab mf_theta(ba, dm, 1, 0);
+            amrex::MultiFab mf_grad(ba, dm, 1, 0);
+            OpenImpala::numpy_to_multifab(theta_zyx, mf_theta, geom, 0);
+
+            VariationalNetworkObjective net(geom, ba, dm, dir, use_hypre, SolverType::PCG,
+                                            inner_tol, inner_maxiter, 0);
+            VariationalEval ev;
+            if (endpoint == "lower") {
+                ev = net.evalLower(mf_theta, s1, s2, mf_grad);
+            } else if (endpoint == "upper") {
+                ev = net.evalUpper(mf_theta, s1, s2, mf_grad);
+            } else {
+                throw std::invalid_argument("endpoint must be 'lower' or 'upper'.");
+            }
+
+            py::dict out;
+            out["objective"] = static_cast<double>(ev.objective);
+            out["dirichlet_energy"] = static_cast<double>(ev.dirichlet_energy);
+            out["rel_residual"] = static_cast<double>(ev.rel_residual);
+            out["cert_err"] = static_cast<double>(ev.cert_err);
+            out["iterations"] = ev.solver_iterations;
+            out["converged"] = ev.solver_converged;
+            out["j_uniform"] = static_cast<double>(net.uniformConductance());
+            out["grad"] = OpenImpala::multifab_to_numpy(mf_grad, geom, 0);
+            return out;
+        },
+        py::arg("theta_zyx"), py::arg("endpoint"), py::arg("dir") = OpenImpala::Direction::Z,
+        py::arg("s1") = 1.0, py::arg("s2") = 1.0e-3, py::arg("inner_tol") = 1.0e-12,
+        py::arg("inner_maxiter") = 200, py::arg("use_hypre") = false,
+        py::arg("max_grid_size") = 32);
+
+    m.def(
+        "certify_greyscale_bounds",
+        [](const py::array_t<double, py::array::c_style | py::array::forcecast>& u_zyx,
+           OpenImpala::Direction dir, amrex::Real eps, int refinement, amrex::Real psf_sigma_fine,
+           amrex::Real psf_truncate, amrex::Real s1, amrex::Real sigma_ratio,
+           amrex::Real upper_reg_ratio, int max_fista_iters, amrex::Real rtol, int check_every,
+           amrex::Real inner_tol, int inner_maxiter, bool use_hypre,
+           OpenImpala::SolverType hypre_solver, amrex::Real time_limit, bool compute_lower,
+           bool compute_upper, bool return_fields, int max_grid_size, int verbose) {
+            auto buf = u_zyx.request();
+            if (buf.ndim != 3) {
+                throw std::invalid_argument("u_zyx must be a 3-D array of shape (nz, ny, nx).");
+            }
+            const int nz = static_cast<int>(buf.shape[0]);
+            const int ny = static_cast<int>(buf.shape[1]);
+            const int nx = static_cast<int>(buf.shape[2]);
+            amrex::Box domain(amrex::IntVect(0, 0, 0), amrex::IntVect(nx - 1, ny - 1, nz - 1));
+            amrex::RealBox rb(
+                {AMREX_D_DECL(0.0, 0.0, 0.0)},
+                {AMREX_D_DECL(static_cast<amrex::Real>(nx), static_cast<amrex::Real>(ny),
+                              static_cast<amrex::Real>(nz))});
+            amrex::Array<int, AMREX_SPACEDIM> is_per{AMREX_D_DECL(0, 0, 0)};
+            amrex::Geometry geom(domain, &rb, amrex::CoordSys::cartesian, is_per.data());
+            amrex::BoxArray ba(domain);
+            ba.maxSize(std::max(4, max_grid_size));
+            amrex::DistributionMapping dm(ba);
+
+            amrex::MultiFab mf_u(ba, dm, 1, 0);
+            OpenImpala::numpy_to_multifab(u_zyx, mf_u, geom, 0);
+
+            CertifiedBoundsConfig cfg;
+            cfg.refinement = refinement;
+            cfg.psf_sigma_fine = psf_sigma_fine;
+            cfg.psf_truncate = psf_truncate;
+            cfg.eps = eps;
+            cfg.s1 = s1;
+            cfg.sigma_ratio = sigma_ratio;
+            cfg.upper_reg_ratio = upper_reg_ratio;
+            cfg.max_fista_iters = max_fista_iters;
+            cfg.rtol = rtol;
+            cfg.check_every = check_every;
+            cfg.inner_tol = inner_tol;
+            cfg.inner_maxiter = inner_maxiter;
+            cfg.use_hypre = use_hypre;
+            cfg.hypre_solver = hypre_solver;
+            cfg.time_limit = time_limit;
+            cfg.compute_lower = compute_lower;
+            cfg.compute_upper = compute_upper;
+            cfg.verbose = verbose;
+
+            std::unique_ptr<amrex::MultiFab> mf_th_lo;
+            std::unique_ptr<amrex::MultiFab> mf_th_hi;
+            amrex::Geometry geom_fine;
+            if (return_fields) {
+                amrex::Box dom_f = amrex::refine(domain, refinement);
+                amrex::RealBox rb_f({AMREX_D_DECL(0.0, 0.0, 0.0)},
+                                    {AMREX_D_DECL(static_cast<amrex::Real>(dom_f.length(0)),
+                                                  static_cast<amrex::Real>(dom_f.length(1)),
+                                                  static_cast<amrex::Real>(dom_f.length(2)))});
+                geom_fine.define(dom_f, &rb_f, amrex::CoordSys::cartesian, is_per.data());
+                amrex::BoxArray ba_f = amrex::refine(ba, refinement);
+                mf_th_lo = std::make_unique<amrex::MultiFab>(ba_f, dm, 1, 0);
+                mf_th_hi = std::make_unique<amrex::MultiFab>(ba_f, dm, 1, 0);
+                mf_th_lo->setVal(0.0);
+                mf_th_hi->setVal(0.0);
+            }
+
+            CertifiedBoundsResult res = CertifiedBoundsSolver::certify(
+                geom, ba, dm, mf_u, dir, cfg, mf_th_lo.get(), mf_th_hi.get());
+
+            auto pack_endpoint = [](const EndpointBoundSummary& ep) {
+                py::dict d;
+                d["primal_value"] = static_cast<double>(ep.primal_value);
+                d["certified"] = static_cast<double>(ep.certified);
+                d["extensive_primal"] = static_cast<double>(ep.extensive_primal);
+                d["extensive_certified"] = static_cast<double>(ep.extensive_certified);
+                d["dual_lb_uncorrected"] = static_cast<double>(ep.dual_lb_uncorrected);
+                d["solver_cert_err"] = static_cast<double>(ep.solver_cert_err);
+                d["solver_rel_residual"] = static_cast<double>(ep.solver_rel_residual);
+                d["fista_iters"] = ep.fista_iters;
+                d["elapsed_s"] = static_cast<double>(ep.elapsed_s);
+                py::list hlist;
+                for (const auto& h : ep.history) {
+                    hlist.append(py::make_tuple(
+                        h.iter, static_cast<double>(h.best_f), static_cast<double>(h.best_lb),
+                        static_cast<double>(h.rel_gap), static_cast<double>(h.rel_residual),
+                        static_cast<double>(h.elapsed_s)));
+                }
+                d["history"] = hlist;
+                return d;
+            };
+
+            py::dict out;
+            out["j_lower"] = static_cast<double>(res.j_lower);
+            out["j_upper"] = static_cast<double>(res.j_upper);
+            out["phi_min"] = static_cast<double>(res.phi_min);
+            out["phi_max"] = static_cast<double>(res.phi_max);
+            out["tau_lower"] = static_cast<double>(res.tau_lower);
+            out["tau_upper_finite"] = res.tau_upper_finite;
+            out["tau_upper"] =
+                res.tau_upper_finite ? py::cast(static_cast<double>(res.tau_upper)) : py::none();
+            out["j_uniform"] = static_cast<double>(res.j_uniform);
+            out["delta_truncation"] = static_cast<double>(res.delta_truncation);
+            out["lower"] = pack_endpoint(res.lower);
+            out["upper"] = pack_endpoint(res.upper);
+            if (return_fields) {
+                out["theta_lower"] = OpenImpala::multifab_to_numpy(*mf_th_lo, geom_fine, 0);
+                out["theta_upper"] = OpenImpala::multifab_to_numpy(*mf_th_hi, geom_fine, 0);
+            }
+            return out;
+        },
+        py::arg("u_zyx"), py::arg("dir") = OpenImpala::Direction::Z, py::arg("eps") = 0.05,
+        py::arg("refinement") = 1, py::arg("psf_sigma_fine") = 0.0, py::arg("psf_truncate") = 4.0,
+        py::arg("s1") = 1.0, py::arg("sigma_ratio") = 1.0e-3, py::arg("upper_reg_ratio") = 1.0e-4,
+        py::arg("max_fista_iters") = 120, py::arg("rtol") = 1.0e-2, py::arg("check_every") = 20,
+        py::arg("inner_tol") = 1.0e-11, py::arg("inner_maxiter") = 200,
+        py::arg("use_hypre") = false, py::arg("hypre_solver") = OpenImpala::SolverType::PCG,
+        py::arg("time_limit") = 1.0e9, py::arg("compute_lower") = true,
+        py::arg("compute_upper") = true, py::arg("return_fields") = false,
+        py::arg("max_grid_size") = 32, py::arg("verbose") = 0);
 }

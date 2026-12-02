@@ -1,0 +1,626 @@
+"""Pure-Python variational greyscale transport bounds [J^-, J^+] (numpy + scipy only).
+
+Implements the exact first-order FISTA + L-BFGS-B separable dual-certificate
+algorithm matching ``src/props/CertifiedBounds.cpp`` and ``fo3d.py`` without
+requiring ``highspy``, ``pyamg``, or ``basecoat`` at runtime.
+"""
+
+from __future__ import annotations
+
+import time
+from typing import Any
+
+import numpy as np
+from scipy.optimize import minimize
+import scipy.sparse as sp
+from scipy.sparse.linalg import cg, spsolve
+
+
+class _Res(float):
+    """Relative linear-solve residual carrying an exact a posteriori certificate slack."""
+
+    cert_err: float = 0.0
+
+
+def _reflect_index(idx: int, n: int) -> int:
+    if n <= 1:
+        return 0
+    while idx < 0 or idx >= n:
+        if idx < 0:
+            idx = -idx - 1
+        else:
+            idx = 2 * n - 1 - idx
+    return idx
+
+
+def build_gaussian_bin_matrix_1d(
+    n_coarse: int,
+    refinement: int = 1,
+    psf_sigma_fine: float = 0.0,
+    truncate: float = 4.0,
+) -> np.ndarray:
+    """Build exact 1-D folded reflective-Gaussian + k-cell block-averaging matrix."""
+    if n_coarse <= 0 or refinement <= 0:
+        raise ValueError("n_coarse and refinement must be positive integers")
+    n_fine = n_coarse * refinement
+    if psf_sigma_fine > 0.0:
+        lw = int(truncate * psf_sigma_fine + 0.5)
+        offsets = np.arange(-lw, lw + 1, dtype=np.float64)
+        weights = np.exp(-0.5 * (offsets / psf_sigma_fine) ** 2)
+        weights /= np.sum(weights)
+    else:
+        lw = 0
+        weights = np.array([1.0], dtype=np.float64)
+
+    mat = np.zeros((n_coarse, n_fine), dtype=np.float64)
+    inv_k = 1.0 / float(refinement)
+    for ic in range(n_coarse):
+        for sub in range(refinement):
+            ifine = ic * refinement + sub
+            for r in range(-lw, lw + 1):
+                j = _reflect_index(ifine + r, n_fine)
+                mat[ic, j] += weights[r + lw] * inv_k
+    return mat
+
+
+class Grid3D:
+    """3-D finite-volume cell-centred resistor network with flow along axis 0."""
+
+    def __init__(self, shape: tuple[int, int, int]) -> None:
+        n0, n1, n2 = int(shape[0]), int(shape[1]), int(shape[2])
+        self.shape = (n0, n1, n2)
+        self.n = n0 * n1 * n2
+        self.J_uniform = float(n1 * n2) / float(n0)
+        idx = np.arange(self.n, dtype=np.int64).reshape(shape)
+        e0 = np.column_stack([idx[:-1, :, :].ravel(), idx[1:, :, :].ravel()])
+        e1 = np.column_stack([idx[:, :-1, :].ravel(), idx[:, 1:, :].ravel()])
+        e2 = np.column_stack([idx[:, :, :-1].ravel(), idx[:, :, 1:].ravel()])
+        self.edges = np.vstack([e0, e1, e2])
+        self.top = idx[0, :, :].ravel()
+        self.bot = idx[-1, :, :].ravel()
+
+
+class SeparableOperator3D:
+    """Kronecker product A = A_0 (x) A_1 (x) A_2 and exact transpose A^T."""
+
+    def __init__(self, ops: list[np.ndarray]) -> None:
+        self.ops = [np.asarray(op, dtype=np.float64) for op in ops]
+        self.opsT = [op.T.copy() for op in self.ops]
+        self.coarse_shape = tuple(op.shape[0] for op in self.ops)
+        self.fine_shape = tuple(op.shape[1] for op in self.ops)
+
+    def fwd(self, x: np.ndarray) -> np.ndarray:
+        arr = np.asarray(x, dtype=np.float64).reshape(self.fine_shape)
+        for ax, mat in enumerate(self.ops):
+            arr = np.moveaxis(np.tensordot(mat, arr, axes=([1], [ax])), 0, ax)
+        return arr.ravel()
+
+    def adj(self, y: np.ndarray) -> np.ndarray:
+        arr = np.asarray(y, dtype=np.float64).reshape(self.coarse_shape)
+        for ax, mat_t in enumerate(self.opsT):
+            arr = np.moveaxis(np.tensordot(mat_t, arr, axes=([1], [ax])), 0, ax)
+        return arr.ravel()
+
+
+class EdgeNet:
+    """Matrix-free / sparse 7-point harmonic-mean network solver on Grid3D."""
+
+    def __init__(self, grid: Grid3D, pcg_maxiter: int = 400) -> None:
+        self.g = grid
+        self.i = grid.edges[:, 0]
+        self.j = grid.edges[:, 1]
+        self.T = grid.top
+        self.B = grid.bot
+        self.n = grid.n
+        self.n0 = grid.shape[0]
+        self.pcg_maxiter = pcg_maxiter
+        m = len(self.i)
+        self.Inc = sp.coo_matrix(
+            (
+                np.r_[np.ones(m), -np.ones(m)],
+                (np.r_[np.arange(m), np.arange(m)], np.r_[self.i, self.j]),
+            ),
+            shape=(m, self.n),
+        ).tocsr()
+        self._v: np.ndarray | None = None
+        self.last_r_vec: np.ndarray = np.zeros(self.n, dtype=np.float64)
+
+    def solve(
+        self,
+        g_int: np.ndarray,
+        g_T: np.ndarray,
+        g_B: np.ndarray,
+        tol: float = 1e-11,
+        force_pcg: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray, float, _Res]:
+        n = self.n
+        L = (self.Inc.T @ sp.diags(g_int) @ self.Inc).tocsr()
+        d = np.zeros(n, dtype=np.float64)
+        rhs = np.zeros(n, dtype=np.float64)
+        np.add.at(d, self.T, g_T)
+        np.add.at(d, self.B, g_B)
+        np.add.at(rhs, self.T, g_T)
+        L = (L + sp.diags(d)).tocsr()
+        if n <= 8192 and not force_pcg:
+            v = spsolve(L.tocsc(), rhs)
+        else:
+            diag_inv = 1.0 / np.maximum(L.diagonal(), 1e-30)
+            M = sp.diags(diag_inv)
+            x0 = self._v if self._v is not None and self._v.shape == rhs.shape else None
+            v, _ = cg(L, rhs, x0=x0, rtol=tol, atol=0.0, maxiter=max(self.pcg_maxiter, 1500), M=M)
+        self._v = v
+        dv = self.Inc @ v
+        J = float(
+            np.sum(g_int * dv**2)
+            + np.sum(g_T * (1.0 - v[self.T]) ** 2)
+            + np.sum(g_B * v[self.B] ** 2)
+        )
+        r_vec = L @ v - rhs
+        rhs_norm = float(np.linalg.norm(rhs))
+        res = _Res(float(np.linalg.norm(r_vec)) / rhs_norm if rhs_norm > 0.0 else 0.0)
+        self.last_r_vec = r_vec
+        return v, dv, J, res
+
+
+def lower_obj(
+    net: EdgeNet,
+    th: np.ndarray,
+    s1: float,
+    s2: float,
+    tol: float = 1e-11,
+    force_pcg: bool = False,
+) -> tuple[float, np.ndarray, _Res]:
+    th_c = np.clip(th, 0.0, 1.0)
+    rho = th_c / s1 + (1.0 - th_c) / s2
+    drho = 1.0 / s1 - 1.0 / s2
+    r = 0.5 * (rho[net.i] + rho[net.j])
+    rT = 0.5 * rho[net.T]
+    rB = 0.5 * rho[net.B]
+    v, dv, J, res = net.solve(1.0 / r, 1.0 / rT, 1.0 / rB, tol=tol, force_pcg=force_pcg)
+    w = (dv / r) ** 2 * 0.5 * drho
+    grad = -(np.bincount(net.i, w, net.n) + np.bincount(net.j, w, net.n))
+    grad -= np.bincount(net.T, ((1.0 - v[net.T]) / rT) ** 2 * 0.5 * drho, net.n)
+    grad -= np.bincount(net.B, (v[net.B] / rB) ** 2 * 0.5 * drho, net.n)
+    rv = net.last_r_vec
+    v_opt = (rv < 0.0).astype(np.float64)
+    res.cert_err = max(0.0, -2.0 * float(rv @ (v_opt - v)))
+    return J, grad, res
+
+
+def upper_obj(
+    net: EdgeNet,
+    th: np.ndarray,
+    s1: float,
+    s2: float,
+    tol: float = 1e-11,
+    force_pcg: bool = False,
+) -> tuple[float, np.ndarray, _Res]:
+    th_c = np.clip(th, 0.0, 1.0)
+    a = s2 + (s1 - s2) * th_c
+    R = 0.5 / a[net.i] + 0.5 / a[net.j]
+    RT = 0.5 / a[net.T]
+    RB = 0.5 / a[net.B]
+    v, dv, J, res = net.solve(1.0 / R, 1.0 / RT, 1.0 / RB, tol=tol, force_pcg=force_pcg)
+    q = dv / R / J
+    qT = (1.0 - v[net.T]) / RT / J
+    qB = v[net.B] / RB / J
+    dR = -(s1 - s2) * 0.5 / (a**2)
+    grad = (np.bincount(net.i, q**2, net.n) + np.bincount(net.j, q**2, net.n)) * dR
+    grad += np.bincount(net.T, qT**2, net.n) * dR + np.bincount(net.B, qB**2, net.n) * dR
+    amin = float(np.min(a))
+    lam_min = 4.0 * amin * (np.sin(np.pi / (2.0 * net.n0)) ** 2)
+    rv = net.last_r_vec
+    eta_E = float(rv @ rv) / max(lam_min, 1e-300)
+    if amin <= 0.0 or eta_E >= 0.5 * J:
+        res.cert_err = np.inf
+    else:
+        J_lo = J - eta_E
+        dg_J = 2.0 * abs(s1 - s2) / amin * np.sqrt(J * eta_E)
+        res.cert_err = float(dg_J / (J_lo**2) + np.sum(np.abs(grad)) * ((J / J_lo) ** 2 - 1.0))
+    return 1.0 / J, grad, res
+
+
+def _proj_separable_polytope(
+    sop: SeparableOperator3D,
+    x0: np.ndarray,
+    lo: np.ndarray,
+    hi: np.ndarray,
+    y0: np.ndarray | None = None,
+    maxiter: int = 70,
+) -> tuple[np.ndarray, np.ndarray]:
+    m = len(lo)
+    u0 = np.zeros(2 * m) if y0 is None else np.r_[np.maximum(y0, 0.0), np.maximum(-y0, 0.0)]
+
+    def fg(u: np.ndarray) -> tuple[float, np.ndarray]:
+        y = u[:m] - u[m:]
+        aty = sop.adj(y)
+        s = np.clip(x0 + aty, 0.0, 1.0)
+        As = sop.fwd(s)
+        dual = float(0.5 * np.sum((s - x0) ** 2) - aty @ s + u[:m] @ lo - u[m:] @ hi)
+        return -dual, np.r_[-(lo - As), -(As - hi)]
+
+    res = minimize(
+        fg,
+        u0,
+        jac=True,
+        method="L-BFGS-B",
+        bounds=[(0.0, None)] * (2 * m),
+        options={"maxiter": maxiter, "ftol": 1e-14, "gtol": 1e-10},
+    )
+    y = res.x[:m] - res.x[m:]
+    return np.clip(x0 + sop.adj(y), 0.0, 1.0), y
+
+
+def _separable_exact_dual_lb(
+    sop: SeparableOperator3D,
+    c: np.ndarray,
+    th: np.ndarray,
+    lo: np.ndarray,
+    hi: np.ndarray,
+    y_init: np.ndarray | None = None,
+) -> tuple[float, np.ndarray]:
+    m = len(lo)
+    c_scale = max(float(np.max(np.abs(c))), 1e-12)
+    y = np.zeros(m) if y_init is None else y_init.copy()
+    best_lb = -np.inf
+    best_y = y.copy()
+    for tau in (3e-3 * c_scale, 3e-4 * c_scale, 3e-5 * c_scale, 3e-6 * c_scale):
+        u0 = np.r_[np.maximum(y, 0.0), np.maximum(-y, 0.0)]
+
+        def fg(u: np.ndarray) -> tuple[float, np.ndarray]:
+            yy = u[:m] - u[m:]
+            rc = c - sop.adj(yy)
+            s = np.clip(th - rc / tau, 0.0, 1.0)
+            As = sop.fwd(s)
+            dual = float(rc @ s + 0.5 * tau * np.sum((s - th) ** 2) + u[:m] @ lo - u[m:] @ hi)
+            return -dual, np.r_[-(lo - As), -(As - hi)]
+
+        res = minimize(
+            fg,
+            u0,
+            jac=True,
+            method="L-BFGS-B",
+            bounds=[(0.0, None)] * (2 * m),
+            options={"maxiter": 140, "ftol": 1e-14, "gtol": 1e-10},
+        )
+        y = res.x[:m] - res.x[m:]
+        for sign_y in (y, -y):
+            rc = c - sop.adj(sign_y)
+            exact_lb = float(
+                np.sum(np.minimum(rc, 0.0))
+                + np.maximum(sign_y, 0.0) @ lo
+                + np.minimum(sign_y, 0.0) @ hi
+            )
+            if exact_lb > best_lb:
+                best_lb = exact_lb
+                best_y = sign_y.copy()
+    return best_lb, best_y
+
+
+def fista_separable(
+    obj: Any,
+    sop: SeparableOperator3D,
+    u: np.ndarray,
+    eps: float,
+    th0: np.ndarray,
+    iters: int = 120,
+    rtol: float = 1e-2,
+    check_every: int = 20,
+    time_limit: float = 1e9,
+) -> dict[str, Any]:
+    t0 = time.time()
+    lo, hi = u - eps, u + eps
+    th, y_proj = _proj_separable_polytope(sop, np.clip(th0, 0.0, 1.0), lo, hi)
+    z = th.copy()
+    t_fista = 1.0
+    y_lb = None
+    f_z, grad_z, res_z = obj(z)
+    f_th = f_z
+    best_f, best_th, best_g, best_res = f_z, th.copy(), grad_z.copy(), res_z
+    L = max(float(np.linalg.norm(grad_z)) / np.sqrt(len(th)) * 4.0, 1e-5)
+    best_lb = -np.inf
+    best_uncorr, best_cert_err, best_rel_res = -np.inf, 0.0, float(best_res)
+    hist: list[tuple[int, float, float, float, float, float]] = []
+    iters_done = 0
+
+    for k in range(iters):
+        iters_done = k + 1
+        for _ in range(15):
+            th_new, y_proj = _proj_separable_polytope(
+                sop, z - grad_z / L, lo, hi, y_proj, maxiter=60
+            )
+            dz = th_new - z
+            f_new, g_new, r_new = obj(th_new)
+            if f_new <= f_z + float(grad_z @ dz) + 0.5 * L * float(dz @ dz) + 1e-12:
+                break
+            L *= 2.0
+
+        As_new = sop.fwd(th_new)
+        feas_violation = max(0.0, float(np.max(lo - As_new)), float(np.max(As_new - hi)))
+        if feas_violation > 1e-5:
+            th_new, y_proj = _proj_separable_polytope(sop, th_new, lo, hi, y_proj, maxiter=150)
+            f_new, g_new, r_new = obj(th_new)
+
+        if f_new < best_f:
+            best_f, best_th, best_g, best_res = f_new, th_new.copy(), g_new.copy(), r_new
+
+        if f_new > f_th:
+            t_next = 1.0
+            z = th_new.copy()
+            f_z, grad_z = f_new, g_new
+        else:
+            t_next = 0.5 * (1.0 + np.sqrt(1.0 + 4.0 * t_fista**2))
+            beta = (t_fista - 1.0) / t_next
+            z = np.clip(th_new + beta * (th_new - th), 0.0, 1.0)
+            f_z, grad_z, _ = obj(z)
+
+        th, f_th, t_fista = th_new, f_new, t_next
+        L *= 0.9
+
+        is_check = (
+            ((k + 1) % max(1, check_every) == 0)
+            or (k == iters - 1)
+            or (time.time() - t0 > time_limit)
+        )
+        if is_check:
+            lp_lb, y_lb = _separable_exact_dual_lb(sop, best_g, best_th, lo, hi, y_lb)
+            solver_err = float(getattr(best_res, "cert_err", 0.0))
+            uncorr = best_f + (lp_lb - float(best_g @ best_th))
+            cert = uncorr - solver_err
+            if cert >= best_lb:
+                best_lb = cert
+                best_uncorr = uncorr
+                best_cert_err = solver_err
+                best_rel_res = float(best_res)
+            gap = (best_f - best_lb) / max(abs(best_f), 1e-12)
+            hist.append((k + 1, best_f, best_lb, gap, float(best_res), time.time() - t0))
+            if gap <= rtol or time.time() - t0 > time_limit:
+                break
+
+    return {
+        "theta": best_th,
+        "f": best_f,
+        "lb": best_lb,
+        "dual_lb_uncorrected": best_uncorr,
+        "pcg_cert_err": best_cert_err,
+        "pcg_rel_residual": best_rel_res,
+        "iters": iters_done,
+        "hist": hist,
+        "secs": time.time() - t0,
+    }
+
+
+def _build_forced_conducting_mask_3d(
+    sop: SeparableOperator3D, lo_coarse: np.ndarray
+) -> np.ndarray:
+    """Return binary fine mask (fine_shape) of cells forced to chi_j = 1 by u - eps."""
+    lo_3d = lo_coarse.reshape(sop.coarse_shape)
+    forced = np.zeros(sop.fine_shape, dtype=np.int32)
+    nz_0 = [np.flatnonzero(sop.opsT[0][i] > 0.0) for i in range(sop.fine_shape[0])]
+    nz_1 = [np.flatnonzero(sop.opsT[1][j] > 0.0) for j in range(sop.fine_shape[1])]
+    nz_2 = [np.flatnonzero(sop.opsT[2][k] > 0.0) for k in range(sop.fine_shape[2])]
+    if not np.any(lo_3d > 0.0):
+        return forced
+    for i in range(sop.fine_shape[0]):
+        ic_arr = nz_0[i]
+        wx_arr = sop.opsT[0][i, ic_arr]
+        for j in range(sop.fine_shape[1]):
+            jc_arr = nz_1[j]
+            wxy = np.outer(wx_arr, sop.opsT[1][j, jc_arr])
+            for k in range(sop.fine_shape[2]):
+                kc_arr = nz_2[k]
+                a_ijk = wxy[:, :, None] * sop.opsT[2][k, kc_arr][None, None, :]
+                req = 1.0 - lo_3d[np.ix_(ic_arr, jc_arr, kc_arr)] + 1.0e-14
+                if np.any(a_ijk > req):
+                    forced[i, j, k] = 1
+    return forced
+
+
+def solve_certified_bounds(
+    u_zyx: np.ndarray,
+    *,
+    direction: int = 0,
+    eps: float = 0.05,
+    refinement: int = 1,
+    psf_sigma_fine: float = 0.0,
+    psf_truncate: float = 4.0,
+    s1: float = 1.0,
+    sigma_ratio: float = 1.0e-3,
+    upper_reg_ratio: float = 1.0e-4,
+    max_fista_iters: int = 120,
+    rtol: float = 1e-2,
+    check_every: int = 20,
+    inner_tol: float = 1e-11,
+    inner_maxiter: int = 400,
+    time_limit: float = 1e9,
+    compute_lower: bool = True,
+    compute_upper: bool = True,
+    return_fields: bool = False,
+) -> dict[str, Any]:
+    """Pure-Python certified greyscale bounds [J^-, J^+] on a (nz, ny, nx) array in [0, 1].
+
+    ``direction`` uses NumPy axis convention: 0 -> Z, 1 -> Y, 2 -> X.
+    """
+    u_arr = np.asarray(u_zyx, dtype=np.float64)
+    if u_arr.ndim != 3:
+        raise ValueError(f"Expected 3-D greyscale volume, got {u_arr.ndim}-D")
+    if direction not in (0, 1, 2):
+        raise ValueError(f"Invalid NumPy axis direction {direction}")
+
+    u_perm = np.moveaxis(u_arr, direction, 0) if direction != 0 else u_arr
+    c_shape = u_perm.shape
+    ops = [
+        build_gaussian_bin_matrix_1d(nc, refinement, psf_sigma_fine, psf_truncate)
+        for nc in c_shape
+    ]
+    sop = SeparableOperator3D(ops)
+    grid = Grid3D(sop.fine_shape)
+    norm_scale = grid.J_uniform * s1
+
+    u_flat = u_perm.ravel()
+    lo = u_flat - eps
+    hi = u_flat + eps
+    th_mid = np.full(grid.n, float(np.clip(np.mean(u_flat), 0.05, 0.95)), dtype=np.float64)
+
+    lb_pos, _ = _separable_exact_dual_lb(sop, np.full(grid.n, 1.0 / grid.n), th_mid, lo, hi)
+    lb_neg, _ = _separable_exact_dual_lb(sop, np.full(grid.n, -1.0 / grid.n), th_mid, lo, hi)
+    phi_min = float(np.clip(lb_pos, 0.0, 1.0))
+    phi_max = float(np.clip(-lb_neg, 0.0, 1.0))
+
+    s2_phys = sigma_ratio * s1
+    s2_upper = s2_phys if s2_phys > 0.0 else max(upper_reg_ratio, 1e-6) * s1
+
+    lower_dict: dict[str, Any] = {
+        "primal_value": 0.0,
+        "certified": 0.0,
+        "extensive_primal": 0.0,
+        "extensive_certified": 0.0,
+        "dual_lb_uncorrected": 0.0,
+        "solver_cert_err": 0.0,
+        "solver_rel_residual": 0.0,
+        "fista_iters": 0,
+        "elapsed_s": 0.0,
+        "history": [],
+    }
+    upper_dict: dict[str, Any] = dict(lower_dict)
+    theta_lo_arr: np.ndarray | None = None
+    theta_hi_arr: np.ndarray | None = None
+
+    if compute_lower:
+        if s2_phys > 0.0:
+            net_lo = EdgeNet(grid, pcg_maxiter=inner_maxiter)
+            rho_max = max(
+                phi_min / s1 + (1.0 - phi_min) / s2_phys,
+                phi_max / s1 + (1.0 - phi_max) / s2_phys,
+            )
+            reuss_lb = grid.J_uniform / rho_max
+            r_lo = fista_separable(
+                lambda t: lower_obj(net_lo, t, s1, s2_phys, tol=inner_tol),
+                sop,
+                u_flat,
+                eps,
+                th_mid,
+                iters=max_fista_iters,
+                rtol=rtol,
+                check_every=check_every,
+                time_limit=time_limit,
+            )
+            ext_cert_lo = max(float(r_lo["lb"]), reuss_lb)
+            lower_dict = {
+                "primal_value": float(r_lo["f"]) / norm_scale,
+                "certified": float(np.clip(ext_cert_lo / norm_scale, 0.0, 1.0)),
+                "extensive_primal": float(r_lo["f"]),
+                "extensive_certified": ext_cert_lo,
+                "dual_lb_uncorrected": float(r_lo["dual_lb_uncorrected"]),
+                "solver_cert_err": float(r_lo["pcg_cert_err"]),
+                "solver_rel_residual": float(r_lo["pcg_rel_residual"]),
+                "fista_iters": int(r_lo["iters"]),
+                "elapsed_s": float(r_lo["secs"]),
+                "history": list(r_lo["hist"]),
+            }
+            if return_fields:
+                th_3d = r_lo["theta"].reshape(sop.fine_shape)
+                theta_lo_arr = np.moveaxis(th_3d, 0, direction) if direction != 0 else th_3d
+        else:
+            from . import _solver as pure_solver
+
+            t_lo0 = time.time()
+            forced = _build_forced_conducting_mask_3d(sop, lo)
+            forced_zyx = np.moveaxis(forced, 0, direction) if direction != 0 else forced
+            if return_fields:
+                theta_lo_arr = forced_zyx.astype(np.float64)
+            percolates, active_vf, _ = pure_solver.percolation_check(
+                forced_zyx, phase=1, direction=direction
+            )
+            if percolates and active_vf > 0.0:
+                res_bin = pure_solver.solve_tortuosity(
+                    forced_zyx,
+                    phase=1,
+                    direction=direction,
+                    tol=inner_tol,
+                    maxiter=max(inner_maxiter, 2000),
+                    voxel_size=(1.0, 1.0, 1.0),
+                    bc_inlet_outlet="DirichletHalfCellFace",
+                )
+                deff_f = max(0.0, float(res_bin["effective_diffusivity"]))
+                lower_dict.update(
+                    {
+                        "primal_value": deff_f,
+                        "certified": deff_f,
+                        "extensive_primal": deff_f * norm_scale,
+                        "extensive_certified": deff_f * norm_scale,
+                        "dual_lb_uncorrected": deff_f * norm_scale,
+                        "solver_rel_residual": float(res_bin["residual_norm"]),
+                        "fista_iters": 1,
+                        "elapsed_s": time.time() - t_lo0,
+                    }
+                )
+            else:
+                lower_dict["elapsed_s"] = time.time() - t_lo0
+
+    if compute_upper:
+        net_up = EdgeNet(grid, pcg_maxiter=inner_maxiter)
+        a_max = max(
+            s2_upper + (s1 - s2_upper) * phi_min,
+            s2_upper + (s1 - s2_upper) * phi_max,
+        )
+        voigt_inv_lb = 1.0 / (grid.J_uniform * max(a_max, 1e-30))
+        r_up = fista_separable(
+            lambda t: upper_obj(net_up, t, s1, s2_upper, tol=inner_tol),
+            sop,
+            u_flat,
+            eps,
+            th_mid,
+            iters=max_fista_iters,
+            rtol=rtol,
+            check_every=check_every,
+            time_limit=time_limit,
+        )
+        cert_inv = max(float(r_up["lb"]), voigt_inv_lb)
+        ext_primal_hi = 1.0 / float(r_up["f"]) if float(r_up["f"]) > 0.0 else 0.0
+        ext_cert_hi = 1.0 / cert_inv if cert_inv > 0.0 else np.inf
+        cert_hi_norm = float(np.clip(ext_cert_hi / norm_scale, 0.0, 1.0))
+        cert_hi_norm = max(cert_hi_norm, lower_dict["certified"])
+        upper_dict = {
+            "primal_value": ext_primal_hi / norm_scale,
+            "certified": cert_hi_norm,
+            "extensive_primal": ext_primal_hi,
+            "extensive_certified": ext_cert_hi,
+            "dual_lb_uncorrected": float(r_up["dual_lb_uncorrected"]),
+            "solver_cert_err": float(r_up["pcg_cert_err"]),
+            "solver_rel_residual": float(r_up["pcg_rel_residual"]),
+            "fista_iters": int(r_up["iters"]),
+            "elapsed_s": float(r_up["secs"]),
+            "history": list(r_up["hist"]),
+        }
+        if return_fields:
+            th_3d = r_up["theta"].reshape(sop.fine_shape)
+            theta_hi_arr = np.moveaxis(th_3d, 0, direction) if direction != 0 else th_3d
+
+    j_lo = lower_dict["certified"]
+    j_hi = upper_dict["certified"] if compute_upper else 1.0
+    tau_lo = max(1.0, phi_min / j_hi) if j_hi > 0.0 else np.inf
+    if j_lo > 0.0:
+        tau_hi_finite = True
+        tau_hi: float | None = max(tau_lo, phi_max / j_lo)
+    else:
+        tau_hi_finite = False
+        tau_hi = None
+
+    out: dict[str, Any] = {
+        "j_lower": j_lo,
+        "j_upper": j_hi,
+        "phi_min": phi_min,
+        "phi_max": phi_max,
+        "tau_lower": tau_lo,
+        "tau_upper_finite": tau_hi_finite,
+        "tau_upper": tau_hi,
+        "j_uniform": grid.J_uniform,
+        "delta_truncation": 0.0,
+        "lower": lower_dict,
+        "upper": upper_dict,
+    }
+    if return_fields:
+        out["theta_lower"] = theta_lo_arr
+        out["theta_upper"] = theta_hi_arr
+    return out

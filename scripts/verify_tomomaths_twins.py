@@ -170,7 +170,7 @@ def evaluate_binary_volume(
             1.0,
             0,
             False,
-            core.PrecondType.SMG,
+            core.PrecondType.PFMG,
             {},
             bc_enum,
             float(tol),

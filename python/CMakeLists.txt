@@ -110,6 +110,7 @@ install(FILES
     openimpala/facade.py
     openimpala/cli.py
     openimpala/_solver.py
+    openimpala/_certify.py
     openimpala/_io.py
     openimpala/datasets.py
     openimpala/synthetic.py
@@ -164,6 +165,8 @@ if(BUILD_TESTING)
             "${PYTHON_TEST_DIR}/test_v510_volume_protocol.py")
         openimpala_add_pytest(pytest_m1_halfcell_and_twins
             "${PYTHON_TEST_DIR}/test_m1_halfcell_and_twins.py")
+        openimpala_add_pytest(pytest_certified_bounds
+            "${PYTHON_TEST_DIR}/test_certified_bounds.py")
 
         # --- Tests requiring _core module ---
         openimpala_add_pytest(pytest_enums

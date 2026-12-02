@@ -686,6 +686,26 @@ set_tests_properties(tCellCenterBC_uniform16 PROPERTIES
 )
 
 # ==============================================================================
+# v5.3.0 Certified Greyscale Transport Bounds & Separable Adjoint MPI Tests
+# ==============================================================================
+openimpala_add_test(tCertifiedBounds "${CMAKE_CURRENT_SOURCE_DIR}/tCertifiedBounds.cpp")
+
+if(NOT GPU_BACKEND STREQUAL "CUDA")
+    add_test(
+        NAME tCertifiedBounds_mpi2
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2
+                ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:tCertifiedBounds>
+                amrex.verbose=0
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+    set_tests_properties(tCertifiedBounds_mpi2 PROPERTIES
+        ENVIRONMENT "OMPI_ALLOW_RUN_AS_ROOT=1;OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1;OMPI_MCA_rmaps_base_oversubscribe=1;OMP_NUM_THREADS=1"
+        TIMEOUT 300
+    )
+endif()
+
+# ==============================================================================
 # Unit Tests (Catch2 — fast, no MPI/AMReX required)
 # ==============================================================================
 add_subdirectory(unit)

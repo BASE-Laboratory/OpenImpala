@@ -68,6 +68,18 @@ public:
                          const amrex::Real vhi, int verbose, bool write_plotfile,
                          const std::map<int, amrex::Real>& phase_coeffs = {});
 
+    /** @brief Construct solver directly from a continuous cell-centred diffusivity MultiFab.
+     *
+     *  When @p all_positive_active is true (regularised continuous greyscale fields where
+     *  D(x) > 0 everywhere), skips parallel flood-fill and marks all domain cells active.
+     */
+    TortuositySolverBase(const amrex::Geometry& geom, const amrex::BoxArray& ba,
+                         const amrex::DistributionMapping& dm,
+                         const amrex::MultiFab& mf_diff_coeff_input,
+                         const OpenImpala::Direction dir, const std::string& resultspath = ".",
+                         const amrex::Real vlo = 0.0, const amrex::Real vhi = 1.0, int verbose = 0,
+                         bool write_plotfile = false, bool all_positive_active = true);
+
     ~TortuositySolverBase() override = default;
 
     // Non-copyable
@@ -81,6 +93,19 @@ public:
      *  Returns NaN on failure (non-convergence, flux non-conservation).
      */
     amrex::Real value(const bool refresh = false) override;
+
+    /** @brief Update the cell-centred diffusivity field in-place for iterative drivers (e.g.
+     * FISTA).
+     */
+    virtual void setDiffCoeffField(const amrex::MultiFab& mf_dc, bool warm_start = true,
+                                   bool all_positive_active = true);
+
+    void setWarmStart(bool enable) {
+        m_warm_start = enable;
+    }
+    bool getWarmStart() const {
+        return m_warm_start;
+    }
 
     // --- Public getters ---
     bool getSolverConverged() const {
@@ -106,6 +131,12 @@ public:
     }
     const amrex::MultiFab& getSolutionField() const {
         return m_mf_solution;
+    }
+    const amrex::MultiFab& getDiffCoeffField() const {
+        return m_mf_diff_coeff;
+    }
+    const amrex::iMultiFab& getActiveMask() const {
+        return m_mf_active_mask;
     }
     const amrex::Geometry& getGeometry() const {
         return m_geom;
@@ -207,6 +238,10 @@ protected:
     // If true, solve() pre-computed m_flux_in/out/m_plane_fluxes and
     // value() should skip calling globalFluxes().
     bool m_fluxes_precomputed = false;
+
+    // Warm-start and continuous-field tracking
+    bool m_warm_start = false;
+    bool m_all_cells_active = false;
 };
 
 } // namespace OpenImpala

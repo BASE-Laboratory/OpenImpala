@@ -38,6 +38,7 @@ target_include_directories(openimpala_io PUBLIC
 # Props Library (C++ only — Fortran kernels migrated to native C++)
 # ==============================================================================
 set(PROPS_SOURCES
+    props/CertifiedBounds.cpp
     props/ConnectedComponents.cpp
     props/DeffTensor.cpp
     props/EffectiveDiffusivityHypre.cpp
