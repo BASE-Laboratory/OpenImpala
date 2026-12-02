@@ -66,7 +66,7 @@ struct MacroGeometry {
      * @brief Construct MacroGeometry from an AMReX Geometry and flow Direction.
      *
      * @param geom AMReX Geometry object.
-     * @param flow_dir Flow direction enum (X, Y, or Z).
+     * @param flow_dir_idx Flow direction index (0=X, 1=Y, 2=Z).
      */
     static MacroGeometry fromGeometry(const amrex::Geometry& geom, int flow_dir_idx) {
         const amrex::Box& domain = geom.Domain();

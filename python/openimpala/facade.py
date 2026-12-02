@@ -90,10 +90,10 @@ class TortuosityResult:
     flux_magnitude: Optional[np.ndarray] = None
 
     def _deff_ratio(self) -> float:
-        if self.effective_diffusivity is not None:
-            return float(self.effective_diffusivity)
         if self.tortuosity > 0.0 and np.isfinite(self.tortuosity):
             return float(self.active_volume_fraction) / float(self.tortuosity)
+        if self.effective_diffusivity is not None and np.isfinite(self.effective_diffusivity):
+            return float(self.effective_diffusivity)
         return 0.0
 
     @property

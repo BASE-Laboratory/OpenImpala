@@ -60,6 +60,7 @@ public:
      * @param verbose_level Verbosity level (0=silent, 1=basic, 2+=detailed HYPRE output).
      * Default 1.
      * @param write_plotfile_flag If true, write a plotfile of the solved χ_k field. Default false.
+     * @param phase_coeffs Optional multi-phase diffusivity map {phase_id -> D_i}.
      */
     EffectiveDiffusivityHypre(const amrex::Geometry& geom, const amrex::BoxArray& ba,
                               const amrex::DistributionMapping& dm,

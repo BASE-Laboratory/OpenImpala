@@ -23,9 +23,13 @@ docs/doxygen/
 docs/jupyter_execute/
 docs/tutorials/*.ipynb
 
-# CMake
+# CMake & CTest outputs
 CMakeCache.txt
 CMakeFiles/
 cmake_install.cmake
 Makefile
 *.mod
+t*_results/
+tHDF5Reader_output/
+coverage*.xml
+coverage.txt

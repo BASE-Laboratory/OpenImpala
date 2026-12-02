@@ -558,13 +558,18 @@ class TestRedTeamHardening:
         assert vz_5d == pytest.approx((4.0, 5.0, 6.0))
 
     def test_mpi_env_rank_guard_and_streaming_dataset(self, tmp_path, monkeypatch):
+        import sys
+
         # Simulate non-zero MPI rank via launcher env when AMReX / mpi4py are inactive
-        if oi.build_info()["backend"] == "pure-python":
-            monkeypatch.setenv("OMPI_COMM_WORLD_RANK", "2")
+        with monkeypatch.context() as m:
+            m.setattr(oi.session, "_has_core", lambda: False)
+            m.setitem(sys.modules, "mpi4py", None)
+            m.setitem(sys.modules, "mpi4py.MPI", None)
+            m.setenv("OMPI_COMM_WORLD_RANK", "2")
             assert oi.synthetic._is_io_rank() is False
-            monkeypatch.setenv("OMPI_COMM_WORLD_RANK", "0")
+            m.setenv("OMPI_COMM_WORLD_RANK", "0")
             assert oi.synthetic._is_io_rank() is True
-            monkeypatch.delenv("OMPI_COMM_WORLD_RANK", raising=False)
+            m.delenv("OMPI_COMM_WORLD_RANK", raising=False)
 
         try:
             import zarr  # noqa: F401

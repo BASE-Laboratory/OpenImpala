@@ -74,6 +74,8 @@ public:
      *   Ignored when @p solvertype is a standalone multigrid (SMG/PFMG) or Jacobi.
      *   Default SMG — robust on masked porous-media inputs where PFMG's
      *   semicoarsening fails to converge on the decoupled inactive rows.
+     * @param phase_coeffs Optional multi-phase diffusivity map {phase_id -> D_i}.
+     * @param bc_inlet_outlet Optional inlet/outlet boundary-condition override.
      */
     TortuosityHypre(const amrex::Geometry& geom, const amrex::BoxArray& ba,
                     const amrex::DistributionMapping& dm, const amrex::iMultiFab& mf_phase_input,

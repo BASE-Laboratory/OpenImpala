@@ -43,6 +43,7 @@ public:
      *  @param phase_coeffs           Optional multi-phase diffusivity map {phase_id -> D_i}.
      *  @param precomputed_cell_type  Optional precomputed periodic cell-type mask (0/1/2)
      *                                shared across X, Y, Z solves to avoid repeating BFS.
+     *  @param precision              MLMG V-cycle precision mode (Float64, Float32, or Mixed).
      */
     EffectiveDiffusivityMLMG(const amrex::Geometry& geom, const amrex::BoxArray& ba,
                              const amrex::DistributionMapping& dm,

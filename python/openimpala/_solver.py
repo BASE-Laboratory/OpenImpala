@@ -536,8 +536,11 @@ def solve_tortuosity(
     )
 
     d_scale = float(np.max(diff_coeff))
+    d_ref = float(max(phase_diffusivities.values())) if phase_diffusivities else 1.0
+    if d_ref <= 0.0:
+        d_ref = 1.0
     if D_eff > 1e-15 * max(d_scale, 1e-300):
-        tau = active_vf / D_eff
+        tau = (active_vf * d_ref) / D_eff
     else:
         tau = float("inf")
 
