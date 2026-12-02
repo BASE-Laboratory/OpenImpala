@@ -49,9 +49,9 @@ constexpr int NEIGHBOR_OUTSIDE = -1;
  * @param[in]     domlo   Physical domain lower corner (3 ints).
  * @param[in]     domhi   Physical domain upper corner (3 ints).
  */
-inline void removeIsolatedCells(int* q, const int* q_lo, const int* q_hi, int /*ncomp*/,
-                                const int* bxlo, const int* bxhi, const int* domlo,
-                                const int* domhi) {
+inline void removeIsolatedCells(int* q, const int* q_lo, const int* q_hi,
+                                [[maybe_unused]] int ncomp, const int* bxlo, const int* bxhi,
+                                const int* domlo, const int* domhi) {
     // 3-D column-major indexing for component 0
     const int nx = q_hi[0] - q_lo[0] + 1;
     const int ny = q_hi[1] - q_lo[1] + 1;

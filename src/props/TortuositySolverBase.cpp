@@ -715,7 +715,10 @@ amrex::Real TortuositySolverBase::value(const bool refresh) {
                 if (std::abs(Deff) < tiny_flux_threshold * d_scale) {
                     m_value = std::numeric_limits<amrex::Real>::infinity();
                 } else {
-                    m_value = vf_for_calc / Deff;
+                    const amrex::Real d_ref = (!m_phase_coeff_map.empty() && m_max_diff_coeff > 0.0)
+                                                  ? m_max_diff_coeff
+                                                  : 1.0;
+                    m_value = (vf_for_calc * d_ref) / Deff;
                 }
             }
 

@@ -104,6 +104,7 @@ class TestMultiPhaseTransport:
         # Three-phase battery electrode style: pore (1: 2e-10 m^2/s), CBD (2: 5e-11 m^2/s), AM (0: 0)
         # Parallel channels along Z: 25% pore, 25% CBD, 50% solid AM
         # Exact D_eff = 0.25 * 2e-10 + 0.25 * 5e-11 = 6.25e-11 m^2/s, active_vf = 0.5
+        # Reference D_0 = 2e-10 m^2/s -> D_eff / D_0 = 0.3125, tau = 0.5 / 0.3125 = 1.6
         data = np.zeros((16, 8, 8), dtype=np.int32)
         data[:, 0:2, :] = 1
         data[:, 2:4, :] = 2
@@ -117,6 +118,12 @@ class TestMultiPhaseTransport:
         assert res.solver_converged
         assert res.active_volume_fraction == pytest.approx(0.5, rel=1e-6)
         assert res.effective_diffusivity == pytest.approx(6.25e-11, rel=1e-4)
+        assert res.tortuosity == pytest.approx(1.6, rel=1e-4)
+        assert res.macmullin_number == pytest.approx(3.2, rel=1e-4)
+        assert res.bruggeman_exponent == pytest.approx(
+            float(np.log(0.3125) / np.log(0.5)), rel=1e-4
+        )
+        assert 0.0 <= res.residual_norm < 1e-5
 
 
 class TestAnisotropicVoxelSize:
@@ -135,6 +142,20 @@ class TestAnisotropicVoxelSize:
         assert res_nm.effective_diffusivity == pytest.approx(
             res_unit.effective_diffusivity, rel=1e-5
         )
+        assert 0.0 <= res_nm.residual_norm < 1e-5
+
+        if solver == "mlmg" and oi.build_info()["backend"] == "cpp":
+            for prec in ("float32", "mixed"):
+                res_p = oi.tortuosity(
+                    image,
+                    phase=1,
+                    direction="z",
+                    solver="mlmg",
+                    precision=prec,
+                    voxel_size=50e-9,
+                )
+                assert res_p.solver_converged
+                assert 0.0 <= res_p.residual_norm < 1e-4
 
     @pytest.mark.parametrize("solver", SOLVERS_TO_TEST)
     def test_anisotropic_tortuosity_sensitivity(self, solver):

@@ -59,6 +59,7 @@ public:
      *  @param vhi             Dirichlet potential at outlet face.
      *  @param verbose         Verbosity level (0=silent).
      *  @param write_plotfile  Write AMReX plotfile of solution.
+     *  @param phase_coeffs    Optional multi-phase diffusivity map {phase_id -> D_i}.
      */
     TortuositySolverBase(const amrex::Geometry& geom, const amrex::BoxArray& ba,
                          const amrex::DistributionMapping& dm,

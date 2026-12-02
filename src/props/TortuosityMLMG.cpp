@@ -279,7 +279,9 @@ bool TortuosityMLMG::solveFloat64() {
         m_converged = false;
     }
 
-    m_final_res_norm = res_norm;
+    const amrex::Real ref_norm =
+        m_use_gmres ? (bndry_scale * std::sqrt(est_bndry_cells)) : bndry_scale;
+    m_final_res_norm = (res_norm >= 0.0 && ref_norm > 0.0) ? (res_norm / ref_norm) : res_norm;
     m_mf_solution.FillBoundary(m_geom.periodicity());
     return m_converged;
 }
@@ -440,7 +442,10 @@ bool TortuosityMLMG::solveFloat32() {
         });
     }
     m_mf_solution.FillBoundary(m_geom.periodicity());
-    m_final_res_norm = static_cast<amrex::Real>(res_norm_f);
+    const float ref_norm_f = m_use_gmres ? (bndry_scale * std::sqrt(est_bndry_cells)) : bndry_scale;
+    m_final_res_norm = (res_norm_f >= 0.0f && ref_norm_f > 0.0f)
+                           ? static_cast<amrex::Real>(res_norm_f / ref_norm_f)
+                           : static_cast<amrex::Real>(res_norm_f);
     return m_converged;
 }
 
@@ -665,13 +670,14 @@ bool TortuosityMLMG::solveMixed() {
             amrex::Print() << "TortuosityMLMG(mixed): MLMG solver failed: " << e.what()
                            << std::endl;
         }
+        cur_res = -1.0;
         m_converged = false;
     }
 
     m_num_iterations = total_iters;
-    // Scale normalized residual back to physical operator units for diagnostic parity
-    const amrex::Real phys_scale = d_scale / (h_ref * h_ref);
-    m_final_res_norm = cur_res * phys_scale;
+    const amrex::Real ref_norm =
+        m_use_gmres ? (bndry_scale * std::sqrt(est_bndry_cells)) : bndry_scale;
+    m_final_res_norm = (cur_res >= 0.0 && ref_norm > 0.0) ? (cur_res / ref_norm) : cur_res;
     m_mf_solution.FillBoundary(m_geom.periodicity());
     return m_converged;
 }

@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstddef>
 #include <deque>
+#include <functional>
 #include <iomanip>
 #include <limits>
 #include <stdexcept>
@@ -35,7 +36,7 @@
 
 namespace OpenImpala {
 
-namespace {
+namespace detail {
 
 constexpr amrex::Real kPi = 3.14159265358979323846;
 
@@ -246,10 +247,36 @@ struct LBFGSBPair {
     std::unique_ptr<amrex::MultiFab> y;
 };
 
+using LbfgsEvalFn = std::function<amrex::Real(const amrex::MultiFab&, amrex::MultiFab&)>;
+
+amrex::Real maskedDotMultiFab(const amrex::iMultiFab& mf_free, const amrex::MultiFab& a,
+                              const amrex::MultiFab& b, int ncomp) {
+    amrex::ReduceOps<amrex::ReduceOpSum> dot_op;
+    amrex::ReduceData<amrex::Real> dot_data(dot_op);
+    using Tuple1 = amrex::GpuTuple<amrex::Real>;
+    for (amrex::MFIter mfi(mf_free, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+        const amrex::Box& bx = mfi.tilebox();
+        const auto fa = mf_free.const_array(mfi);
+        const auto aa = a.const_array(mfi);
+        const auto ba_arr = b.const_array(mfi);
+        dot_op.eval(bx, dot_data, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+            amrex::Real acc = 0.0;
+            for (int c = 0; c < ncomp; ++c) {
+                if (fa(i, j, k, c) != 0) {
+                    acc += aa(i, j, k, c) * ba_arr(i, j, k, c);
+                }
+            }
+            return Tuple1{acc};
+        });
+    }
+    amrex::Real val = amrex::get<0>(dot_data.value());
+    amrex::ParallelDescriptor::ReduceRealSum(val);
+    return val;
+}
+
 /** @brief Self-contained distributed reduced-subspace L-BFGS-B minimiser on u >= 0 (2 components).
  */
-template <typename EvalFG>
-void runNonNegativeLBFGSB(amrex::MultiFab& mf_u, EvalFG&& eval_fg, int maxiter,
+void runNonNegativeLBFGSB(amrex::MultiFab& mf_u, const LbfgsEvalFn& eval_fg, int maxiter,
                           amrex::Real ftol = 1.0e-14, amrex::Real gtol = 1.0e-10,
                           int history_m = 10, amrex::Real init_bb_step = 1.0,
                           amrex::Real gamma_min = 1.0e-8) {
@@ -367,30 +394,6 @@ void runNonNegativeLBFGSB(amrex::MultiFab& mf_u, EvalFG&& eval_fg, int maxiter,
             }
         }
 
-        auto maskedDot = [&](const amrex::MultiFab& a, const amrex::MultiFab& b) {
-            amrex::ReduceOps<amrex::ReduceOpSum> dot_op;
-            amrex::ReduceData<amrex::Real> dot_data(dot_op);
-            using Tuple1 = amrex::GpuTuple<amrex::Real>;
-            for (amrex::MFIter mfi(mf_free, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
-                const amrex::Box& bx = mfi.tilebox();
-                const auto fa = mf_free.const_array(mfi);
-                const auto aa = a.const_array(mfi);
-                const auto ba_arr = b.const_array(mfi);
-                dot_op.eval(bx, dot_data, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
-                    amrex::Real acc = 0.0;
-                    for (int c = 0; c < ncomp; ++c) {
-                        if (fa(i, j, k, c) != 0) {
-                            acc += aa(i, j, k, c) * ba_arr(i, j, k, c);
-                        }
-                    }
-                    return Tuple1{acc};
-                });
-            }
-            amrex::Real val = amrex::get<0>(dot_data.value());
-            amrex::ParallelDescriptor::ReduceRealSum(val);
-            return val;
-        };
-
         std::vector<amrex::Real> alpha(static_cast<std::size_t>(m_cur), 0.0);
         int last_valid = -1;
         for (int h = m_cur - 1; h >= 0; --h) {
@@ -400,8 +403,9 @@ void runNonNegativeLBFGSB(amrex::MultiFab& mf_u, EvalFG&& eval_fg, int maxiter,
             if (last_valid < 0) {
                 last_valid = h;
             }
-            const amrex::Real ah = maskedDot(*hist[static_cast<std::size_t>(h)].s, mf_q) /
-                                   sy_vec[static_cast<std::size_t>(h)];
+            const amrex::Real ah =
+                maskedDotMultiFab(mf_free, *hist[static_cast<std::size_t>(h)].s, mf_q, ncomp) /
+                sy_vec[static_cast<std::size_t>(h)];
             alpha[static_cast<std::size_t>(h)] = ah;
             for (amrex::MFIter mfi(mf_q, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
                 const amrex::Box& bx = mfi.tilebox();
@@ -433,8 +437,9 @@ void runNonNegativeLBFGSB(amrex::MultiFab& mf_u, EvalFG&& eval_fg, int maxiter,
             if (!pair_ok[static_cast<std::size_t>(h)]) {
                 continue;
             }
-            const amrex::Real bh = maskedDot(*hist[static_cast<std::size_t>(h)].y, mf_q) /
-                                   sy_vec[static_cast<std::size_t>(h)];
+            const amrex::Real bh =
+                maskedDotMultiFab(mf_free, *hist[static_cast<std::size_t>(h)].y, mf_q, ncomp) /
+                sy_vec[static_cast<std::size_t>(h)];
             const amrex::Real diff = alpha[static_cast<std::size_t>(h)] - bh;
             for (amrex::MFIter mfi(mf_q, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
                 const amrex::Box& bx = mfi.tilebox();
@@ -590,8 +595,154 @@ void runNonNegativeLBFGSB(amrex::MultiFab& mf_u, EvalFG&& eval_fg, int maxiter,
     }
 }
 
-template <typename ObjFn>
-EndpointBoundSummary runFistaSeparable(ObjFn&& obj_fn, const SeparableBlurBinOperator& sop,
+using FistaObjFn = std::function<VariationalEval(const amrex::MultiFab&, amrex::MultiFab&)>;
+
+struct ProjDualEval {
+    const SeparableBlurBinOperator& sop;
+    const amrex::MultiFab& mf_x0;
+    const amrex::MultiFab& mf_lo;
+    const amrex::MultiFab& mf_hi;
+    amrex::MultiFab& mf_y_cur;
+    amrex::MultiFab& mf_As;
+    amrex::MultiFab& mf_aty;
+    amrex::MultiFab& mf_s;
+
+    amrex::Real operator()(const amrex::MultiFab& u_in, amrex::MultiFab& g_out) const {
+        for (amrex::MFIter mfi(mf_y_cur, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+            const amrex::Box& bx = mfi.tilebox();
+            const auto yc = mf_y_cur.array(mfi);
+            const auto ua = u_in.const_array(mfi);
+            amrex::ParallelFor(bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                yc(i, j, k, 0) = ua(i, j, k, 0) - ua(i, j, k, 1);
+            });
+        }
+
+        sop.adj(mf_y_cur, mf_aty);
+
+        amrex::ReduceOps<amrex::ReduceOpSum> f_op;
+        amrex::ReduceData<amrex::Real> f_data(f_op);
+        using Tuple1 = amrex::GpuTuple<amrex::Real>;
+        for (amrex::MFIter mfi(mf_s, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+            const amrex::Box& bx = mfi.tilebox();
+            const auto sa = mf_s.array(mfi);
+            const auto x0a = mf_x0.const_array(mfi);
+            const auto atya = mf_aty.const_array(mfi);
+            f_op.eval(bx, f_data, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                const amrex::Real x0v = x0a(i, j, k, 0);
+                const amrex::Real a_v = atya(i, j, k, 0);
+                const amrex::Real sv = std::clamp<amrex::Real>(x0v + a_v, 0.0, 1.0);
+                sa(i, j, k, 0) = sv;
+                const amrex::Real diff = sv - x0v;
+                return Tuple1{0.5 * diff * diff - a_v * sv};
+            });
+        }
+        const amrex::Real fine_part = amrex::get<0>(f_data.value());
+
+        sop.fwd(mf_s, mf_As);
+
+        amrex::ReduceOps<amrex::ReduceOpSum> c_op;
+        amrex::ReduceData<amrex::Real> c_data(c_op);
+        for (amrex::MFIter mfi(g_out, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+            const amrex::Box& bx = mfi.tilebox();
+            const auto ga = g_out.array(mfi);
+            const auto ua = u_in.const_array(mfi);
+            const auto asa = mf_As.const_array(mfi);
+            const auto loa = mf_lo.const_array(mfi);
+            const auto hia = mf_hi.const_array(mfi);
+            c_op.eval(bx, c_data, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                const amrex::Real asv = asa(i, j, k, 0);
+                const amrex::Real lov = loa(i, j, k, 0);
+                const amrex::Real hiv = hia(i, j, k, 0);
+                ga(i, j, k, 0) = asv - lov;
+                ga(i, j, k, 1) = hiv - asv;
+                return Tuple1{ua(i, j, k, 0) * lov - ua(i, j, k, 1) * hiv};
+            });
+        }
+        const amrex::Real coarse_part = amrex::get<0>(c_data.value());
+
+        amrex::Real parts[2] = {fine_part, coarse_part};
+        amrex::ParallelDescriptor::ReduceRealSum(parts, 2);
+        return -(parts[0] + parts[1]);
+    }
+};
+
+struct HomotopyDualEval {
+    const SeparableBlurBinOperator& sop;
+    const amrex::MultiFab& mf_c;
+    const amrex::MultiFab& mf_theta_ref;
+    const amrex::MultiFab& mf_lo;
+    const amrex::MultiFab& mf_hi;
+    amrex::MultiFab& mf_y_cur;
+    amrex::MultiFab& mf_As;
+    amrex::MultiFab& mf_aty;
+    amrex::MultiFab& mf_s;
+    amrex::Real tau;
+    amrex::Real inv_tau;
+
+    amrex::Real operator()(const amrex::MultiFab& u_in, amrex::MultiFab& g_out) const {
+        const amrex::Real tau_v = tau;
+        const amrex::Real inv_tau_v = inv_tau;
+        for (amrex::MFIter mfi(mf_y_cur, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+            const amrex::Box& bx = mfi.tilebox();
+            const auto yc = mf_y_cur.array(mfi);
+            const auto ua = u_in.const_array(mfi);
+            amrex::ParallelFor(bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                yc(i, j, k, 0) = ua(i, j, k, 0) - ua(i, j, k, 1);
+            });
+        }
+
+        sop.adj(mf_y_cur, mf_aty);
+
+        amrex::ReduceOps<amrex::ReduceOpSum> f_op;
+        amrex::ReduceData<amrex::Real> f_data(f_op);
+        using Tuple1 = amrex::GpuTuple<amrex::Real>;
+        for (amrex::MFIter mfi(mf_s, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+            const amrex::Box& bx = mfi.tilebox();
+            const auto sa = mf_s.array(mfi);
+            const auto ca = mf_c.const_array(mfi);
+            const auto tha = mf_theta_ref.const_array(mfi);
+            const auto atya = mf_aty.const_array(mfi);
+            f_op.eval(bx, f_data, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                const amrex::Real rc = ca(i, j, k, 0) - atya(i, j, k, 0);
+                const amrex::Real thv = tha(i, j, k, 0);
+                const amrex::Real sv = std::clamp<amrex::Real>(thv - rc * inv_tau_v, 0.0, 1.0);
+                sa(i, j, k, 0) = sv;
+                const amrex::Real d = sv - thv;
+                return Tuple1{rc * sv + 0.5 * tau_v * d * d};
+            });
+        }
+        const amrex::Real fine_part = amrex::get<0>(f_data.value());
+
+        sop.fwd(mf_s, mf_As);
+
+        amrex::ReduceOps<amrex::ReduceOpSum> c_op;
+        amrex::ReduceData<amrex::Real> c_data(c_op);
+        for (amrex::MFIter mfi(g_out, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+            const amrex::Box& bx = mfi.tilebox();
+            const auto ga = g_out.array(mfi);
+            const auto ua = u_in.const_array(mfi);
+            const auto asa = mf_As.const_array(mfi);
+            const auto loa = mf_lo.const_array(mfi);
+            const auto hia = mf_hi.const_array(mfi);
+            c_op.eval(bx, c_data, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                const amrex::Real asv = asa(i, j, k, 0);
+                const amrex::Real lov = loa(i, j, k, 0);
+                const amrex::Real hiv = hia(i, j, k, 0);
+                ga(i, j, k, 0) = asv - lov;
+                ga(i, j, k, 1) = hiv - asv;
+                return Tuple1{ua(i, j, k, 0) * lov - ua(i, j, k, 1) * hiv};
+            });
+        }
+        const amrex::Real coarse_part = amrex::get<0>(c_data.value());
+
+        amrex::Real parts[2] = {fine_part, coarse_part};
+        amrex::ParallelDescriptor::ReduceRealSum(parts, 2);
+        return -(parts[0] + parts[1]);
+    }
+};
+
+EndpointBoundSummary runFistaSeparable(const FistaObjFn& obj_fn,
+                                       const SeparableBlurBinOperator& sop,
                                        const amrex::MultiFab& mf_lo, const amrex::MultiFab& mf_hi,
                                        const amrex::MultiFab& mf_th0, int max_iters,
                                        amrex::Real rtol, int check_every, amrex::Real time_limit,
@@ -803,7 +954,9 @@ EndpointBoundSummary runFistaSeparable(ObjFn&& obj_fn, const SeparableBlurBinOpe
     return summary;
 }
 
-} // namespace
+} // namespace detail
+
+using namespace detail;
 
 // ===========================================================================
 // VariationalNetworkObjective
@@ -1334,64 +1487,7 @@ void CertifiedBoundsSolver::projectSeparablePolytope(
         mf_u.setVal(0.0);
     }
 
-    auto eval_fg = [&](const amrex::MultiFab& u_in, amrex::MultiFab& g_out) -> amrex::Real {
-        for (amrex::MFIter mfi(mf_y_cur, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
-            const amrex::Box& bx = mfi.tilebox();
-            const auto yc = mf_y_cur.array(mfi);
-            const auto ua = u_in.const_array(mfi);
-            amrex::ParallelFor(bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
-                yc(i, j, k, 0) = ua(i, j, k, 0) - ua(i, j, k, 1);
-            });
-        }
-
-        sop.adj(mf_y_cur, mf_aty);
-
-        amrex::ReduceOps<amrex::ReduceOpSum> f_op;
-        amrex::ReduceData<amrex::Real> f_data(f_op);
-        using Tuple1 = amrex::GpuTuple<amrex::Real>;
-        for (amrex::MFIter mfi(mf_s, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
-            const amrex::Box& bx = mfi.tilebox();
-            const auto sa = mf_s.array(mfi);
-            const auto x0a = mf_x0.const_array(mfi);
-            const auto atya = mf_aty.const_array(mfi);
-            f_op.eval(bx, f_data, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
-                const amrex::Real x0v = x0a(i, j, k, 0);
-                const amrex::Real a_v = atya(i, j, k, 0);
-                const amrex::Real sv = std::clamp<amrex::Real>(x0v + a_v, 0.0, 1.0);
-                sa(i, j, k, 0) = sv;
-                const amrex::Real diff = sv - x0v;
-                return Tuple1{0.5 * diff * diff - a_v * sv};
-            });
-        }
-        const amrex::Real fine_part = amrex::get<0>(f_data.value());
-
-        sop.fwd(mf_s, mf_As);
-
-        amrex::ReduceOps<amrex::ReduceOpSum> c_op;
-        amrex::ReduceData<amrex::Real> c_data(c_op);
-        for (amrex::MFIter mfi(g_out, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
-            const amrex::Box& bx = mfi.tilebox();
-            const auto ga = g_out.array(mfi);
-            const auto ua = u_in.const_array(mfi);
-            const auto asa = mf_As.const_array(mfi);
-            const auto loa = mf_lo.const_array(mfi);
-            const auto hia = mf_hi.const_array(mfi);
-            c_op.eval(bx, c_data, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
-                const amrex::Real asv = asa(i, j, k, 0);
-                const amrex::Real lov = loa(i, j, k, 0);
-                const amrex::Real hiv = hia(i, j, k, 0);
-                ga(i, j, k, 0) = asv - lov;
-                ga(i, j, k, 1) = hiv - asv;
-                return Tuple1{ua(i, j, k, 0) * lov - ua(i, j, k, 1) * hiv};
-            });
-        }
-        const amrex::Real coarse_part = amrex::get<0>(c_data.value());
-
-        amrex::Real parts[2] = {fine_part, coarse_part};
-        amrex::ParallelDescriptor::ReduceRealSum(parts, 2);
-        return -(parts[0] + parts[1]);
-    };
-
+    ProjDualEval eval_fg{sop, mf_x0, mf_lo, mf_hi, mf_y_cur, mf_As, mf_aty, mf_s};
     runNonNegativeLBFGSB(mf_u, eval_fg, maxiter, 1.0e-14, 1.0e-10, 10);
 
     for (amrex::MFIter mfi(mf_y, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
@@ -1464,64 +1560,8 @@ amrex::Real CertifiedBoundsSolver::separableExactDualLB(
         }
 
         const amrex::Real inv_tau = 1.0 / tau;
-        auto eval_fg = [&](const amrex::MultiFab& u_in, amrex::MultiFab& g_out) -> amrex::Real {
-            for (amrex::MFIter mfi(mf_y_cur, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
-                const amrex::Box& bx = mfi.tilebox();
-                const auto yc = mf_y_cur.array(mfi);
-                const auto ua = u_in.const_array(mfi);
-                amrex::ParallelFor(bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
-                    yc(i, j, k, 0) = ua(i, j, k, 0) - ua(i, j, k, 1);
-                });
-            }
-
-            sop.adj(mf_y_cur, mf_aty);
-
-            amrex::ReduceOps<amrex::ReduceOpSum> f_op;
-            amrex::ReduceData<amrex::Real> f_data(f_op);
-            using Tuple1 = amrex::GpuTuple<amrex::Real>;
-            for (amrex::MFIter mfi(mf_s, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
-                const amrex::Box& bx = mfi.tilebox();
-                const auto sa = mf_s.array(mfi);
-                const auto ca = mf_c.const_array(mfi);
-                const auto tha = mf_theta_ref.const_array(mfi);
-                const auto atya = mf_aty.const_array(mfi);
-                f_op.eval(bx, f_data, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
-                    const amrex::Real rc = ca(i, j, k, 0) - atya(i, j, k, 0);
-                    const amrex::Real thv = tha(i, j, k, 0);
-                    const amrex::Real sv = std::clamp<amrex::Real>(thv - rc * inv_tau, 0.0, 1.0);
-                    sa(i, j, k, 0) = sv;
-                    const amrex::Real d = sv - thv;
-                    return Tuple1{rc * sv + 0.5 * tau * d * d};
-                });
-            }
-            const amrex::Real fine_part = amrex::get<0>(f_data.value());
-
-            sop.fwd(mf_s, mf_As);
-
-            amrex::ReduceOps<amrex::ReduceOpSum> c_op;
-            amrex::ReduceData<amrex::Real> c_data(c_op);
-            for (amrex::MFIter mfi(g_out, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
-                const amrex::Box& bx = mfi.tilebox();
-                const auto ga = g_out.array(mfi);
-                const auto ua = u_in.const_array(mfi);
-                const auto asa = mf_As.const_array(mfi);
-                const auto loa = mf_lo.const_array(mfi);
-                const auto hia = mf_hi.const_array(mfi);
-                c_op.eval(bx, c_data, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
-                    const amrex::Real asv = asa(i, j, k, 0);
-                    const amrex::Real lov = loa(i, j, k, 0);
-                    const amrex::Real hiv = hia(i, j, k, 0);
-                    ga(i, j, k, 0) = asv - lov;
-                    ga(i, j, k, 1) = hiv - asv;
-                    return Tuple1{ua(i, j, k, 0) * lov - ua(i, j, k, 1) * hiv};
-                });
-            }
-            const amrex::Real coarse_part = amrex::get<0>(c_data.value());
-
-            amrex::Real parts[2] = {fine_part, coarse_part};
-            amrex::ParallelDescriptor::ReduceRealSum(parts, 2);
-            return -(parts[0] + parts[1]);
-        };
+        HomotopyDualEval eval_fg{sop,   mf_c,   mf_theta_ref, mf_lo, mf_hi,  mf_y_cur,
+                                 mf_As, mf_aty, mf_s,         tau,   inv_tau};
 
         const amrex::Real curv_step = std::min<amrex::Real>(1.0, kappa * tau * 10.0);
         const amrex::Real g_min = std::min<amrex::Real>(1.0e-8, 0.01 * kappa * tau);

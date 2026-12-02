@@ -276,10 +276,27 @@ inline void tortuosityFillMatrix(amrex::Real* a, amrex::Real* rhs, amrex::Real* 
  * Builds the interior stencil via tortuosityFillMatrix(), then applies
  * inlet/outlet and lateral boundary conditions via BoundaryCondition objects.
  *
+ * @param a                Output stencil coefficient buffer (size NSTENCIL * nval).
+ * @param rhs              Output right-hand-side vector (size nval).
+ * @param xinit            Output initial-guess vector (size nval).
+ * @param nval             Number of valid cells in bxlo:bxhi.
+ * @param active_mask      Integer activity mask array (1 = active, 0 = inactive).
+ * @param mask_lo          Lower index bounds of active_mask (including ghosts).
+ * @param mask_hi          Upper index bounds of active_mask (including ghosts).
+ * @param diff_coeff       Cell-centred diffusivity array.
+ * @param dc_lo            Lower index bounds of diff_coeff (including ghosts).
+ * @param dc_hi            Upper index bounds of diff_coeff (including ghosts).
+ * @param bxlo             Lower corner of valid patch box.
+ * @param bxhi             Upper corner of valid patch box.
+ * @param domlo            Lower corner of physical domain box.
+ * @param domhi            Upper corner of physical domain box.
+ * @param dxinv            Inverse squared cell spacings (1/dx^2, 1/dy^2, 1/dz^2).
+ * @param vlo              Dirichlet value at low inlet face.
+ * @param vhi              Dirichlet value at high outlet face.
+ * @param dir              Flow direction index (0=X, 1=Y, 2=Z).
+ * @param verbose          Verbosity level.
  * @param bc_inlet_outlet  BC strategy for domain faces perpendicular to flow direction.
  * @param bc_sides         BC strategy for domain faces parallel to flow direction (lateral).
- *
- * All other parameters are identical to the interior-only overload.
  */
 inline void tortuosityFillMatrix(amrex::Real* a, amrex::Real* rhs, amrex::Real* xinit, int nval,
                                  const int* active_mask, const int* mask_lo, const int* mask_hi,

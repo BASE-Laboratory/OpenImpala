@@ -52,6 +52,8 @@ public:
      *  @param maxiter         Max V-cycles before giving up. Default 200.
      *  @param max_coarsening_level  Deepest MG level. Default 30 (i.e. unlimited
      *                               in practice — bounded by the grid).
+     *  @param phase_coeffs          Optional multi-phase diffusivity map {phase_id -> D_i}.
+     *  @param precision             MLMG V-cycle precision mode (Float64, Float32, or Mixed).
      *
      *  Explicit params are the starting values; a ``[mlmg]`` block in the inputs
      *  file (``mlmg.eps``, ``mlmg.maxiter``, ``mlmg.max_coarsening_level``,

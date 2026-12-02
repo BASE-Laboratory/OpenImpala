@@ -381,7 +381,7 @@ public:
 
 private:
 #ifndef OPENIMPALA_VERSION_STRING
-#define OPENIMPALA_VERSION_STRING "5.3.0"
+#define OPENIMPALA_VERSION_STRING "5.3.1"
 #endif
     static constexpr const char* OPENIMPALA_VERSION = OPENIMPALA_VERSION_STRING;
 
