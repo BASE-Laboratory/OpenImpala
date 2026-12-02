@@ -374,6 +374,7 @@ jobs:
               ctest --output-on-failure --timeout 300 -LE python
 
               cd /src
+              OPENIMPALA_DIFFUSION_BIN=/src/cmake_build_cov/src/Diffusion \
               PYTHONPATH=/src/python /usr/bin/python3.11 -m pytest python/tests/ \
                 -v --tb=short -p no:cacheprovider \
                 --cov=openimpala \
@@ -396,6 +397,8 @@ jobs:
               gcovr --root . \
                 --filter "src/" \
                 --filter "python/bindings/" \
+                --exclude-throw-branches \
+                --exclude-unreachable-branches \
                 --print-summary \
                 --gcov-ignore-parse-errors=suspicious_hits.warn_once_per_file \
                 --xml coverage.xml \

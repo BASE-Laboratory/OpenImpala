@@ -4,6 +4,7 @@
  */
 
 #include "CertifiedBounds.H"
+#include "HDF5Reader.H"
 #include "ImageLoader.H"
 #include "RawReader.H"
 #include "TortuosityMLMG.H"
@@ -459,10 +460,67 @@ void testHardeningEdgeCases() {
             AMREX_ALWAYS_ASSERT(std::abs(ua(i, j, k, 0) - expected) < 1.0e-12);
         });
     }
+    const ImageData timg = loadImage(tif_path, "image", 90.0, 4, 0);
+    AMREX_ALWAYS_ASSERT(timg.domain_box.numPts() == 512);
+
+    // 5. HDF5 (.h5 UINT8 & UINT16) and RAW (.raw UINT8) loadGreyscaleImage + loadImage coverage
+    const std::string h5_path =
+        (std::filesystem::temp_directory_path() / "oi_tcert_grey_u8_u16.h5").string();
+    const std::string raw2_path =
+        (std::filesystem::temp_directory_path() / "oi_tcert_grey_loader.raw").string();
+    if (amrex::ParallelDescriptor::IOProcessor()) {
+        std::vector<std::uint8_t> buf8(8UL * 8UL * 8UL);
+        std::vector<std::uint16_t> buf16(8UL * 8UL * 8UL);
+        for (std::size_t idx = 0; idx < buf8.size(); ++idx) {
+            buf8[idx] = static_cast<std::uint8_t>(idx % 256);
+            buf16[idx] = static_cast<std::uint16_t>(100U + (idx % 200U) * 10U);
+        }
+        {
+            H5::H5File h5f(h5_path, H5F_ACC_TRUNC);
+            hsize_t dims[3] = {8, 8, 8};
+            H5::DataSpace dspace(3, dims);
+            H5::DataSet ds8 = h5f.createDataSet("u8", H5::PredType::NATIVE_UINT8, dspace);
+            ds8.write(buf8.data(), H5::PredType::NATIVE_UINT8);
+            H5::DataSet ds16 = h5f.createDataSet("u16", H5::PredType::NATIVE_UINT16, dspace);
+            ds16.write(buf16.data(), H5::PredType::NATIVE_UINT16);
+        }
+        {
+            std::ofstream ofs(raw2_path, std::ios::binary);
+            ofs.write(reinterpret_cast<const char*>(buf8.data()),
+                      static_cast<std::streamsize>(buf8.size()));
+        }
+    }
+    amrex::ParallelDescriptor::Barrier();
+
+    const GreyscaleImageData gh5_u8 = loadGreyscaleImage(h5_path, "u8", 4, 0.0, 0.0, 0);
+    AMREX_ALWAYS_ASSERT(std::abs(gh5_u8.raw_inv_span - (1.0 / 255.0)) < 1.0e-15);
+    const GreyscaleImageData gh5_u16 = loadGreyscaleImage(h5_path, "u16", 4, 100.0, 2100.0, 0);
+    AMREX_ALWAYS_ASSERT(std::abs(gh5_u16.raw_base - 100.0) < 1.0e-15);
+    AMREX_ALWAYS_ASSERT(std::abs(gh5_u16.raw_inv_span - (1.0 / 2000.0)) < 1.0e-15);
+    const ImageData ih5 = loadImage(h5_path, "u8", 100.0, 4, 0);
+    AMREX_ALWAYS_ASSERT(ih5.domain_box.numPts() == 512);
+
+    {
+        amrex::ParmParse pp_raw("raw");
+        pp_raw.add("width", 8);
+        pp_raw.add("height", 8);
+        pp_raw.add("depth", 8);
+        pp_raw.add("datatype", std::string("UINT8"));
+        const GreyscaleImageData graw = loadGreyscaleImage(raw2_path, "image", 4, 0.0, 0.0, 0);
+        AMREX_ALWAYS_ASSERT(std::abs(graw.raw_inv_span - (1.0 / 255.0)) < 1.0e-15);
+        const ImageData iraw = loadImage(raw2_path, "image", 100.0, 4, 0);
+        AMREX_ALWAYS_ASSERT(iraw.domain_box.numPts() == 512);
+        (void)pp_raw.remove("width");
+        (void)pp_raw.remove("height");
+        (void)pp_raw.remove("depth");
+        (void)pp_raw.remove("datatype");
+    }
 
     amrex::ParallelDescriptor::Barrier();
     if (amrex::ParallelDescriptor::IOProcessor()) {
         std::filesystem::remove(tif_path);
+        std::filesystem::remove(h5_path);
+        std::filesystem::remove(raw2_path);
     }
 }
 
