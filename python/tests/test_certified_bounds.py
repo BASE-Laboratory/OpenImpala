@@ -332,20 +332,34 @@ def test_sigma_ratio_zero_unconverged_and_dmp_slack_safety() -> None:
 
 
 def test_diffusion_cli_greyscale_raw_threshold_and_phase0_alignment(tmp_path: Path) -> None:
-    """Diffusion CLI maps raw uint8 threshold_val=90 and aligns phase_id=0 with certified_bounds."""
+    """Diffusion CLI maps raw uint8 threshold_val=90, aligns phase_id=0, and reports infeasibility."""
     import json
+    import os
     import shutil
     import subprocess
 
     tifffile = pytest.importorskip("tifffile")
-    diff_bin = Path("/tmp/oi-cmake-build/src/Diffusion")
-    if not diff_bin.exists():
+    repo_root = Path(__file__).resolve().parents[2]
+    candidates: list[Path] = []
+    env_bin = os.environ.get("OPENIMPALA_DIFFUSION_BIN")
+    if env_bin:
+        candidates.append(Path(env_bin))
+    candidates.extend(
+        [
+            repo_root / "cmake_build_cov" / "src" / "Diffusion",
+            repo_root / "cmake_build" / "src" / "Diffusion",
+            repo_root / "build" / "src" / "Diffusion",
+            Path("/tmp/oi-cmake-build/src/Diffusion"),
+        ]
+    )
+    diff_bin = next((p for p in candidates if p.exists()), None)
+    if diff_bin is None:
         found = shutil.which("Diffusion")
         if found is None:
             pytest.skip("Compiled Diffusion CLI binary not present")
         diff_bin = Path(found)
 
-    # Dark conducting pore channel (raw = 10 <= 90 -> phase 0) inside bright solid (raw = 240 -> phase 1)
+    # 1. Feasible dark conducting pore channel (raw = 10 <= 90 -> phase 0) inside bright solid (raw = 240)
     vol_u8 = np.full((8, 8, 8), 240, dtype=np.uint8)
     vol_u8[:, 2:6, 2:6] = 10
     tif_path = tmp_path / "dark_pore_u8.tif"
@@ -366,9 +380,10 @@ def test_diffusion_cli_greyscale_raw_threshold_and_phase0_alignment(tmp_path: Pa
         "cert.enable=1",
         "cert.eps=0.06",
         "cert.sigma_ratio=0.0",
+        "cert.voxel_size=1.0 1.0 1.0",
         "cert.max_fista_iters=35",
         "cert.check_every=35",
-        "verbose=0",
+        "verbose=1",
     ]
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr + "\n" + proc.stdout
@@ -382,9 +397,41 @@ def test_diffusion_cli_greyscale_raw_threshold_and_phase0_alignment(tmp_path: Pa
     assert 0.20 < float(cb["J_lower"]) <= seg_deff + 1e-6
     assert seg_deff <= float(cb["J_upper"]) + 1e-6
 
+    # 2. Infeasible error budget via Diffusion CLI (checkerboard under psf_sigma_fine=1.5, eps=0.002)
+    idx = np.indices((8, 8, 8)).sum(axis=0)
+    chk_u8 = np.where(idx % 2 == 0, 255, 0).astype(np.uint8)
+    chk_path = tmp_path / "checker_u8.tif"
+    tifffile.imwrite(chk_path, chk_u8)
+    out_infeas = tmp_path / "results_infeas"
+
+    cmd_infeas = [
+        str(diff_bin),
+        f"data_path={tmp_path}",
+        "filename=checker_u8.tif",
+        f"results_path={out_infeas}",
+        "calculation_method=flow_through",
+        "direction=Z",
+        "solver_type=MLMG",
+        "phase_id=1",
+        "threshold_val=127",
+        "cert.eps=0.002",
+        "cert.psf_sigma_fine=1.5",
+        "cert.sigma_ratio=0.01",
+        "cert.max_fista_iters=15",
+        "verbose=1",
+    ]
+    proc2 = subprocess.run(cmd_infeas, capture_output=True, text=True, check=False)
+    assert proc2.returncode == 0, proc2.stderr + "\n" + proc2.stdout
+    cb_infeas = json.loads((out_infeas / "results.json").read_text())["openimpala"]["results"]["Z"][
+        "certified_bounds"
+    ]
+    assert cb_infeas["feasible"] is False
+    assert cb_infeas["J_lower"] is None
+    assert cb_infeas["J_upper"] is None
+
 
 def test_python_cli_certify_subcommand(tmp_path: Path) -> None:
-    """openimpala certify CLI subcommand writes valid JSON certified_bounds output."""
+    """openimpala certify CLI subcommand writes valid JSON certified_bounds and exit codes."""
     import json
     from openimpala.cli import main as cli_main
 
@@ -402,6 +449,10 @@ def test_python_cli_certify_subcommand(tmp_path: Path) -> None:
             "0.05",
             "--direction",
             "z",
+            "--voxel-size",
+            "1.0",
+            "1.0",
+            "1.0",
             "--sigma-ratio",
             "0.0",
             "--max-fista-iters",
@@ -419,5 +470,32 @@ def test_python_cli_certify_subcommand(tmp_path: Path) -> None:
     assert cb["feasible"] is True
     assert 0.20 < float(cb["J_lower"]) <= 0.25 + 1e-6
     assert 0.25 <= float(cb["J_upper"]) + 1e-6
+
+    # Check HTML repr and interval/width properties on feasible & infeasible results
+    res_ok = oi.certify_bounds(vol, eps=0.05, direction="z", sigma_ratio=0.0, max_fista_iters=20)
+    assert res_ok.interval == (res_ok.j_lower, res_ok.j_upper)
+    assert res_ok.width == pytest.approx(res_ok.j_upper - res_ok.j_lower)
+    assert "<table>" in res_ok._repr_html_()
+
+    idx = np.indices((8, 8, 8)).sum(axis=0)
+    chk = (idx % 2 == 0).astype(np.float64)
+    chk_npy = tmp_path / "chk.npy"
+    np.save(chk_npy, chk)
+    rc_infeas = cli_main(
+        [
+            "certify",
+            str(chk_npy),
+            "--eps",
+            "0.002",
+            "--psf-sigma-fine",
+            "1.5",
+            "--output",
+            str(tmp_path / "infeas.json"),
+        ]
+    )
+    assert rc_infeas == 2
+    res_bad = oi.certify_bounds(chk, eps=0.002, psf_sigma_fine=1.5, max_fista_iters=15)
+    assert "False" in res_bad._repr_html_()
+
 
 
