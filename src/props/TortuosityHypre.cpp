@@ -298,6 +298,82 @@ OpenImpala::TortuosityHypre::TortuosityHypre(
     }
 }
 
+OpenImpala::TortuosityHypre::TortuosityHypre(
+    const amrex::Geometry& geom, const amrex::BoxArray& ba, const amrex::DistributionMapping& dm,
+    const amrex::MultiFab& mf_diff_coeff_input, const OpenImpala::Direction dir,
+    const SolverType st, const std::string& resultspath, const amrex::Real vlo,
+    const amrex::Real vhi, int verbose, bool write_plotfile, const PrecondType precond_type,
+    std::optional<BCType> bc_inlet_outlet, bool all_positive_active)
+    : HypreStructSolver(geom, ba, dm, st, 1e-9, 200, verbose), m_mf_phase(ba, dm, 1, 1), m_phase(1),
+      m_vf(1.0), m_dir(dir), m_vlo(vlo), m_vhi(vhi), m_resultspath(resultspath),
+      m_write_plotfile(write_plotfile), m_precond_type(precond_type),
+      m_mf_phi(ba, dm, numComponentsPhi, 1), m_mf_active_mask(ba, dm, 1, 1),
+      m_mf_diff_coeff(ba, dm, 1, 1), m_active_vf(0.0), m_first_call(true),
+      m_value(std::numeric_limits<amrex::Real>::quiet_NaN()), m_flux_in(0.0), m_flux_out(0.0) {
+    static std::once_flag hypre_once;
+    std::call_once(hypre_once, []() { HYPRE_Init(); });
+
+    m_mf_phase.setVal(1);
+    m_mf_phi.setVal(0.0);
+    m_is_multi_phase = true;
+
+    if (bc_inlet_outlet.has_value()) {
+        m_bc_inlet_outlet_type = *bc_inlet_outlet;
+    } else {
+        m_bc_inlet_outlet_type = BCType::DirichletHalfCellFace;
+    }
+    m_bc_sides_type = BCType::Neumann;
+    m_bc_inlet_outlet = createBC(m_bc_inlet_outlet_type);
+    m_bc_sides = createBC(m_bc_sides_type);
+
+    setDiffCoeffField(mf_diff_coeff_input, false, all_positive_active);
+}
+
+void OpenImpala::TortuosityHypre::setDiffCoeffField(const amrex::MultiFab& mf_dc, bool warm_start,
+                                                    bool all_positive_active) {
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(mf_dc.nComp() >= 1,
+                                     "setDiffCoeffField requires at least 1 component");
+    m_mf_diff_coeff.setVal(0.0);
+    amrex::Copy(m_mf_diff_coeff, mf_dc, 0, 0, 1, 0);
+    m_mf_diff_coeff.FillBoundary(m_geom.periodicity());
+
+    m_max_diff_coeff = m_mf_diff_coeff.max(0, 0, false);
+    if (m_max_diff_coeff <= 0.0) {
+        m_max_diff_coeff = 1.0;
+    }
+
+    if (all_positive_active) {
+        if (!m_all_cells_active) {
+            m_mf_active_mask.setVal(cell_active);
+            m_mf_active_mask.FillBoundary(m_geom.periodicity());
+            m_all_cells_active = true;
+        }
+        m_active_vf = 1.0;
+    } else {
+        m_all_cells_active = false;
+        amrex::iMultiFab mf_traversable = buildTraversableMask();
+        generateActivityMask(mf_traversable, 1, m_dir);
+    }
+
+    m_warm_start = warm_start;
+    m_first_call = true;
+    m_value = std::numeric_limits<amrex::Real>::quiet_NaN();
+    m_deff = std::numeric_limits<amrex::Real>::quiet_NaN();
+
+    if (m_active_vf <= std::numeric_limits<amrex::Real>::epsilon()) {
+        m_first_call = false;
+        m_deff = 0.0;
+        return;
+    }
+
+    if (m_grid == nullptr) {
+        bool needs_periodic = (m_bc_sides && m_bc_sides->needsPeriodicGrid());
+        setupGrid(needs_periodic);
+        HypreStructSolver::setupStencil();
+    }
+    setupMatrixEquation();
+}
+
 // Destructor is defaulted — HypreStructSolver base class handles HYPRE cleanup.
 
 void TortuosityHypre::initializeDiffCoeff() {
@@ -702,10 +778,100 @@ void OpenImpala::TortuosityHypre::setupMatrixEquation() {
         amrex::Print() << "  setupMatrixEq: Finished MFIter loop." << std::endl;
     }
 
+    if (m_warm_start && m_has_valid_solution) {
+        std::vector<HYPRE_Real> warm_buf_host;
+        for (amrex::MFIter mfi(m_mf_phi, false); mfi.isValid(); ++mfi) {
+            const amrex::Box& bx = mfi.validbox();
+            const int npts = static_cast<int>(bx.numPts());
+            if (npts == 0) {
+                continue;
+            }
+            auto hypre_lo = OpenImpala::TortuosityHypre::loV(bx);
+            auto hypre_hi = OpenImpala::TortuosityHypre::hiV(bx);
+            amrex::Array4<const amrex::Real> const phi_arr = m_mf_phi.const_array(mfi, SolnComp);
+            const auto lo = amrex::lbound(bx);
+            const int nx_box = bx.length(0);
+            const int ny_box = bx.length(1);
+#ifdef OPENIMPALA_USE_GPU
+            amrex::Gpu::DeviceVector<HYPRE_Real> d_warm(npts);
+            HYPRE_Real* dst_ptr = d_warm.data();
+            amrex::ParallelFor(bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                const long long lin = static_cast<long long>(k - lo.z) * nx_box * ny_box +
+                                      static_cast<long long>(j - lo.y) * nx_box +
+                                      static_cast<long long>(i - lo.x);
+                dst_ptr[lin] = static_cast<HYPRE_Real>(phi_arr(i, j, k));
+            });
+            amrex::Gpu::streamSynchronize();
+            HYPRE_Int wierr =
+                HYPRE_StructVectorSetBoxValues(m_x, hypre_lo.data(), hypre_hi.data(), dst_ptr);
+            HYPRE_CHECK(wierr);
+#else
+            warm_buf_host.resize(npts);
+            HYPRE_Real* dst_ptr = warm_buf_host.data();
+            amrex::LoopOnCpu(bx, [&](int i, int j, int k) {
+                const long long lin = static_cast<long long>(k - lo.z) * nx_box * ny_box +
+                                      static_cast<long long>(j - lo.y) * nx_box +
+                                      static_cast<long long>(i - lo.x);
+                dst_ptr[lin] = static_cast<HYPRE_Real>(phi_arr(i, j, k));
+            });
+            HYPRE_Int wierr =
+                HYPRE_StructVectorSetBoxValues(m_x, hypre_lo.data(), hypre_hi.data(), dst_ptr);
+            HYPRE_CHECK(wierr);
+#endif
+        }
+    }
+
     // Assemble via base class
     assembleSystem();
 }
 
+void OpenImpala::TortuosityHypre::extractSolutionFromHypre() {
+    if (m_x == nullptr) {
+        return;
+    }
+    amrex::MultiFab mf_soln_temp(m_ba, m_dm, 1, 1);
+    mf_soln_temp.setVal(0.0);
+    std::vector<HYPRE_Real> soln_buffer_host;
+    for (amrex::MFIter mfi(mf_soln_temp, false); mfi.isValid(); ++mfi) {
+        const amrex::Box& bx = mfi.validbox();
+        const int npts = static_cast<int>(bx.numPts());
+        if (npts == 0) {
+            continue;
+        }
+        auto hypre_lo = OpenImpala::TortuosityHypre::loV(bx);
+        auto hypre_hi = OpenImpala::TortuosityHypre::hiV(bx);
+#ifdef AMREX_USE_GPU
+        amrex::Gpu::DeviceVector<HYPRE_Real> d_soln_buffer(npts);
+        HYPRE_Int get_ierr = HYPRE_StructVectorGetBoxValues(m_x, hypre_lo.data(), hypre_hi.data(),
+                                                            d_soln_buffer.data());
+        const HYPRE_Real* src_ptr = d_soln_buffer.data();
+#else
+        soln_buffer_host.resize(npts);
+        HYPRE_Int get_ierr = HYPRE_StructVectorGetBoxValues(m_x, hypre_lo.data(), hypre_hi.data(),
+                                                            soln_buffer_host.data());
+        const HYPRE_Real* src_ptr = soln_buffer_host.data();
+#endif
+        if (get_ierr != 0) {
+            amrex::Warning("HYPRE_StructVectorGetBoxValues failed during solution extraction!");
+        }
+        amrex::Array4<amrex::Real> const soln_arr = mf_soln_temp.array(mfi);
+        const auto lo = amrex::lbound(bx);
+        const int nx_box = bx.length(0);
+        const int ny_box = bx.length(1);
+        amrex::ParallelFor(bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+            const long long lin = static_cast<long long>(k - lo.z) * nx_box * ny_box +
+                                  static_cast<long long>(j - lo.y) * nx_box +
+                                  static_cast<long long>(i - lo.x);
+            soln_arr(i, j, k, 0) = static_cast<amrex::Real>(src_ptr[lin]);
+        });
+    }
+#ifdef AMREX_USE_GPU
+    amrex::Gpu::streamSynchronize();
+#endif
+    mf_soln_temp.FillBoundary(m_geom.periodicity());
+    amrex::Copy(m_mf_phi, mf_soln_temp, 0, SolnComp, 1, 1);
+    m_has_valid_solution = true;
+}
 
 // --- solve ---
 bool OpenImpala::TortuosityHypre::solve() {
@@ -714,6 +880,7 @@ bool OpenImpala::TortuosityHypre::solve() {
     // Delegate solver dispatch to base class. The preconditioner choice only affects
     // Krylov solvers (PCG/GMRES/FlexGMRES/BiCGSTAB); standalone SMG/PFMG/Jacobi ignore it.
     runSolver(m_precond_type);
+    extractSolutionFromHypre();
     // Plotfile writing remains the same...
     if (m_write_plotfile && m_converged) {
         if (m_verbose > 0 && amrex::ParallelDescriptor::IOProcessor()) {

@@ -391,6 +391,7 @@ def __getattr__(name):
         "particle_size_distribution",
         "through_thickness_profile",
         "rev_study",
+        "certify_bounds",
         "to_pybamm_parameters",
         "export_bpx_json",
         "estimate_memory",
@@ -405,6 +406,7 @@ def __getattr__(name):
         "ParticleSizeDistributionResult",
         "ThroughThicknessResult",
         "REVStudyResult",
+        "CertifiedBoundsResult",
     }
     _IO_ATTRS = {
         "calculate_otsu_threshold",
@@ -484,6 +486,7 @@ __all__ = [
     "particle_size_distribution",
     "through_thickness_profile",
     "rev_study",
+    "certify_bounds",
     "to_pybamm_parameters",
     "export_bpx_json",
     "estimate_memory",
@@ -505,4 +508,5 @@ __all__ = [
     "ParticleSizeDistributionResult",
     "ThroughThicknessResult",
     "REVStudyResult",
+    "CertifiedBoundsResult",
 ]

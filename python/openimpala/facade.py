@@ -2524,3 +2524,319 @@ def read_image(
         img = img.with_voxel_size(dx=dx, dy=dy, dz=dz)
 
     return reader, img
+
+
+@dataclasses.dataclass
+class CertifiedBoundsResult:
+    """Rigorous greyscale effective-diffusivity / conductivity bounds ``[J^-, J^+]``.
+
+    Bounds are normalised by bulk conducting-phase diffusivity ``s1`` so
+    ``0 <= j_lower <= D_eff / D_0 <= j_upper <= 1`` encloses every fine-grid
+    microstructure consistent with ``||A theta - u||_inf <= eps``.
+    """
+
+    j_lower: float
+    j_upper: float
+    primal_lower: float
+    primal_upper: float
+    phi_bounds: tuple[float, float]
+    tortuosity_interval: tuple[float, Optional[float]]
+    eps: float
+    refinement: int
+    psf_sigma_fine: float
+    sigma_ratio: float
+    direction: str
+    coarse_shape: tuple[int, int, int]
+    fine_shape: tuple[int, int, int]
+    fista_iters: tuple[int, int]
+    dual_gap_rel: tuple[float, float]
+    inexact_solver_slack: tuple[float, float]
+    j_uniform: float
+    lower_details: dict[str, Any]
+    upper_details: dict[str, Any]
+    theta_lower: Optional[np.ndarray] = None
+    theta_upper: Optional[np.ndarray] = None
+
+    @property
+    def interval(self) -> tuple[float, float]:
+        """Certified ``(J_lower, J_upper)`` interval for ``D_eff / D_0``."""
+        return (self.j_lower, self.j_upper)
+
+    @property
+    def width(self) -> float:
+        """Uncertainty width ``J_upper - J_lower``."""
+        return float(self.j_upper - self.j_lower)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-serialisable dictionary matching C++ ``ResultsJSON.H``."""
+        return {
+            "J_lower": float(self.j_lower),
+            "J_upper": float(self.j_upper),
+            "primal_lower": float(self.primal_lower),
+            "primal_upper": float(self.primal_upper),
+            "phi_bounds": [float(self.phi_bounds[0]), float(self.phi_bounds[1])],
+            "tortuosity_interval": [
+                float(self.tortuosity_interval[0]),
+                float(self.tortuosity_interval[1])
+                if self.tortuosity_interval[1] is not None
+                and math.isfinite(self.tortuosity_interval[1])
+                else None,
+            ],
+            "dual_gap_rel": {
+                "lower": float(self.dual_gap_rel[0]),
+                "upper": float(self.dual_gap_rel[1]),
+            },
+            "inexact_solver_slack": {
+                "lower": float(self.inexact_solver_slack[0]),
+                "upper": float(self.inexact_solver_slack[1]),
+            },
+            "eps": float(self.eps),
+            "sigma_ratio": float(self.sigma_ratio),
+            "refinement": int(self.refinement),
+            "psf_sigma_fine": float(self.psf_sigma_fine),
+            "fine_grid": [int(self.fine_shape[2]), int(self.fine_shape[1]), int(self.fine_shape[0])],
+            "coarse_grid": [
+                int(self.coarse_shape[2]),
+                int(self.coarse_shape[1]),
+                int(self.coarse_shape[0]),
+            ],
+            "fista_iters": {
+                "lower": int(self.fista_iters[0]),
+                "upper": int(self.fista_iters[1]),
+            },
+        }
+
+    def _repr_html_(self) -> str:
+        tau_hi_s = (
+            f"{self.tortuosity_interval[1]:.6f}"
+            if self.tortuosity_interval[1] is not None
+            and math.isfinite(self.tortuosity_interval[1])
+            else "&infin;"
+        )
+        return (
+            "<table>"
+            "<tr><th>Certified Metric</th><th>Value</th></tr>"
+            f"<tr><td>D_eff / D_0 interval</td><td>[{self.j_lower:.6f}, {self.j_upper:.6f}]</td></tr>"
+            f"<tr><td>Tortuosity interval</td><td>[{self.tortuosity_interval[0]:.6f}, {tau_hi_s}]</td></tr>"
+            f"<tr><td>Volume fraction bounds</td><td>[{self.phi_bounds[0]:.6f}, {self.phi_bounds[1]:.6f}]</td></tr>"
+            f"<tr><td>Direction / eps / k</td><td>{self.direction} / {self.eps:.4g} / {self.refinement}</td></tr>"
+            "</table>"
+        )
+
+
+def _extract_greyscale_array(
+    data: Any,
+    *,
+    u_phase0: Optional[float] = None,
+    u_phase1: Optional[float] = None,
+    hdf5_dataset: str = "/data",
+    zarr_array_path: Optional[str] = None,
+    zarr_level: int = 0,
+) -> np.ndarray:
+    """Coerce a greyscale array, VolumeProtocol, or path into a float64 (nz, ny, nx) array in [0, 1]."""
+    raw: np.ndarray
+    if isinstance(data, np.ndarray):
+        raw = data
+    elif isinstance(data, (str, os.PathLike)):
+        p_str = os.fspath(data)
+        fmt = _detect_file_format(p_str, None)
+        from ._io import read_hdf5_volume, read_tiff_volume, read_zarr_volume
+
+        if fmt == "tiff":
+            raw = read_tiff_volume(p_str)
+        elif fmt == "hdf5":
+            raw = read_hdf5_volume(p_str, dataset=hdf5_dataset)
+        elif fmt == "npy":
+            raw = np.load(p_str)
+        elif fmt == "zarr":
+            raw, _ = read_zarr_volume(
+                p_str, array_path=zarr_array_path, label_key=None, level=zarr_level, threshold=None
+            )
+        else:
+            raise ValueError(f"Unsupported greyscale path format '{fmt}' for certify_bounds.")
+    elif hasattr(data, "primary") and hasattr(data.primary, "data"):
+        raw = np.asarray(data.primary.data)
+    elif hasattr(data, "data"):
+        raw = np.asarray(data.data)
+    elif hasattr(data, "to_numpy"):
+        raw = np.asarray(data.to_numpy())
+    else:
+        raw = np.asarray(data)
+
+    if raw.ndim != 3:
+        raise ValueError(f"certify_bounds expects a 3-D volume (nz, ny, nx), got shape {raw.shape}")
+
+    arr_f = np.asarray(raw, dtype=np.float64)
+    if u_phase0 is not None and u_phase1 is not None and abs(u_phase1 - u_phase0) > 0.0:
+        scaled = (arr_f - float(u_phase0)) / (float(u_phase1) - float(u_phase0))
+    elif raw.dtype == np.uint8:
+        scaled = arr_f / 255.0
+    elif raw.dtype == np.uint16:
+        scaled = arr_f / 65535.0
+    else:
+        scaled = arr_f
+    return np.ascontiguousarray(np.clip(scaled, 0.0, 1.0), dtype=np.float64)
+
+
+def certify_bounds(
+    data: Any,
+    *,
+    eps: float = 0.05,
+    direction: Union[str, "Direction"] = "z",
+    refinement: int = 1,
+    psf_sigma_fine: float = 0.0,
+    psf_truncate: float = 4.0,
+    s1: float = 1.0,
+    sigma_ratio: float = 1.0e-3,
+    upper_reg_ratio: float = 1.0e-4,
+    u_phase0: Optional[float] = None,
+    u_phase1: Optional[float] = None,
+    max_fista_iters: int = 120,
+    rtol: float = 1.0e-2,
+    check_every: int = 20,
+    inner_tol: float = 1.0e-11,
+    inner_maxiter: int = 200,
+    solver: str = "mlmg",
+    time_limit: float = 1.0e9,
+    compute_lower: bool = True,
+    compute_upper: bool = True,
+    return_fields: bool = False,
+    max_grid_size: Union[int, str] = "auto",
+    hdf5_dataset: str = "/data",
+    zarr_array_path: Optional[str] = None,
+    zarr_level: int = 0,
+    verbose: int = 0,
+) -> CertifiedBoundsResult:
+    """Compute rigorous convex lower and upper transport bounds ``[J^-, J^+]`` from greyscale data.
+
+    Encloses the normalised effective diffusivity ``D_eff / D_0 = J / s1`` of every fine-grid
+    field ``0 <= theta <= 1`` satisfying ``||A theta - u||_inf <= eps``, where ``A`` is
+    separable 3-D reflective Gaussian blur (``psf_sigma_fine``) followed by ``refinement``-cell
+    block averaging, using adaptive-restart FISTA, exact homotopy dual certificates, and exact
+    a posteriori linear-solver residual slacks.
+    """
+    if eps < 0.0:
+        raise ValueError(f"eps must be >= 0, got {eps}")
+    if refinement < 1:
+        raise ValueError(f"refinement must be >= 1, got {refinement}")
+    if s1 <= 0.0:
+        raise ValueError(f"s1 must be > 0, got {s1}")
+    if sigma_ratio < 0.0:
+        raise ValueError(f"sigma_ratio must be >= 0, got {sigma_ratio}")
+
+    _ensure_initialized()
+    d_int = _parse_direction_int(direction)
+    dir_upper = _DIR_NAMES[d_int].upper()
+    numpy_axis = 2 - d_int
+
+    u_zyx = _extract_greyscale_array(
+        data,
+        u_phase0=u_phase0,
+        u_phase1=u_phase1,
+        hdf5_dataset=hdf5_dataset,
+        zarr_array_path=zarr_array_path,
+        zarr_level=zarr_level,
+    )
+    coarse_shape = (int(u_zyx.shape[0]), int(u_zyx.shape[1]), int(u_zyx.shape[2]))
+    fine_shape = (
+        coarse_shape[0] * int(refinement),
+        coarse_shape[1] * int(refinement),
+        coarse_shape[2] * int(refinement),
+    )
+
+    solver_norm = solver.strip().lower()
+    if _is_pure_python() or solver_norm in ("pure", "pure-python", "pure_python", "scipy"):
+        from . import _certify
+
+        raw_out = _certify.solve_certified_bounds(
+            u_zyx,
+            direction=numpy_axis,
+            eps=float(eps),
+            refinement=int(refinement),
+            psf_sigma_fine=float(psf_sigma_fine),
+            psf_truncate=float(psf_truncate),
+            s1=float(s1),
+            sigma_ratio=float(sigma_ratio),
+            upper_reg_ratio=float(upper_reg_ratio),
+            max_fista_iters=int(max_fista_iters),
+            rtol=float(rtol),
+            check_every=int(check_every),
+            inner_tol=float(inner_tol),
+            inner_maxiter=int(inner_maxiter),
+            time_limit=float(time_limit),
+            compute_lower=bool(compute_lower),
+            compute_upper=bool(compute_upper),
+            return_fields=bool(return_fields),
+        )
+    else:
+        _core = _get_core()
+        dir_enum = getattr(_core.Direction, dir_upper)
+        use_hypre = solver_norm not in ("mlmg", "auto")
+        hypre_st = _core.SolverType.PCG
+        if use_hypre and solver_norm not in ("hypre", "pcg"):
+            hypre_st = _parse_solver_type(solver_norm)
+        mgs = _auto_grid_size(coarse_shape) if isinstance(max_grid_size, str) else int(max_grid_size)
+        raw_out = dict(
+            _core.certify_greyscale_bounds(
+                u_zyx,
+                dir=dir_enum,
+                eps=float(eps),
+                refinement=int(refinement),
+                psf_sigma_fine=float(psf_sigma_fine),
+                psf_truncate=float(psf_truncate),
+                s1=float(s1),
+                sigma_ratio=float(sigma_ratio),
+                upper_reg_ratio=float(upper_reg_ratio),
+                max_fista_iters=int(max_fista_iters),
+                rtol=float(rtol),
+                check_every=int(check_every),
+                inner_tol=float(inner_tol),
+                inner_maxiter=int(inner_maxiter),
+                use_hypre=bool(use_hypre),
+                hypre_solver=hypre_st,
+                time_limit=float(time_limit),
+                compute_lower=bool(compute_lower),
+                compute_upper=bool(compute_upper),
+                return_fields=bool(return_fields),
+                max_grid_size=int(mgs),
+                verbose=int(verbose),
+            )
+        )
+
+    lo_d = dict(raw_out["lower"])
+    up_d = dict(raw_out["upper"])
+    lo_hist = list(lo_d.get("history", []))
+    up_hist = list(up_d.get("history", []))
+    gap_lo = float(lo_hist[-1][3]) if lo_hist else 0.0
+    gap_up = float(up_hist[-1][3]) if up_hist else 0.0
+
+    return CertifiedBoundsResult(
+        j_lower=float(raw_out["j_lower"]),
+        j_upper=float(raw_out["j_upper"]),
+        primal_lower=float(lo_d["primal_value"]),
+        primal_upper=float(up_d["primal_value"]),
+        phi_bounds=(float(raw_out["phi_min"]), float(raw_out["phi_max"])),
+        tortuosity_interval=(
+            float(raw_out["tau_lower"]),
+            float(raw_out["tau_upper"]) if raw_out["tau_upper"] is not None else None,
+        ),
+        eps=float(eps),
+        refinement=int(refinement),
+        psf_sigma_fine=float(psf_sigma_fine),
+        sigma_ratio=float(sigma_ratio),
+        direction=dir_upper,
+        coarse_shape=coarse_shape,
+        fine_shape=fine_shape,
+        fista_iters=(int(lo_d["fista_iters"]), int(up_d["fista_iters"])),
+        dual_gap_rel=(gap_lo, gap_up),
+        inexact_solver_slack=(
+            float(lo_d["solver_cert_err"]),
+            float(up_d["solver_cert_err"]),
+        ),
+        j_uniform=float(raw_out["j_uniform"]),
+        lower_details=lo_d,
+        upper_details=up_d,
+        theta_lower=raw_out.get("theta_lower"),
+        theta_upper=raw_out.get("theta_upper"),
+    )
+

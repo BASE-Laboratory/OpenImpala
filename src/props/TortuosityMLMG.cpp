@@ -79,6 +79,26 @@ TortuosityMLMG::TortuosityMLMG(const amrex::Geometry& geom, const amrex::BoxArra
     }
 }
 
+TortuosityMLMG::TortuosityMLMG(const amrex::Geometry& geom, const amrex::BoxArray& ba,
+                               const amrex::DistributionMapping& dm,
+                               const amrex::MultiFab& mf_diff_coeff_input,
+                               const OpenImpala::Direction dir, const std::string& resultspath,
+                               const amrex::Real vlo, const amrex::Real vhi, int verbose,
+                               bool write_plotfile, amrex::Real eps, int maxiter,
+                               int max_coarsening_level, MLMGPrecision precision,
+                               bool all_positive_active)
+    : TortuositySolverBase(geom, ba, dm, mf_diff_coeff_input, dir, resultspath, vlo, vhi, verbose,
+                           write_plotfile, all_positive_active),
+      m_eps(eps), m_maxiter(maxiter), m_max_coarsening_level(max_coarsening_level),
+      m_precision(precision) {
+    if (m_precision == MLMGPrecision::Float32) {
+        m_flux_tol = std::max(m_flux_tol, static_cast<amrex::Real>(5.0e-3));
+    }
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(m_eps > 0.0, "Solver tolerance must be positive");
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(m_maxiter > 0, "Max iterations must be positive");
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(m_gmres_restart > 0, "GMRES restart length must be positive");
+}
+
 void TortuosityMLMG::initializeLinearRampSolution() {
     const int idir = static_cast<int>(m_dir);
     const amrex::Box& domain = m_geom.Domain();
@@ -114,6 +134,36 @@ void TortuosityMLMG::initializeLinearRampSolution() {
     m_mf_solution.FillBoundary(m_geom.periodicity());
 }
 
+void TortuosityMLMG::applyBoundaryGhostValues() {
+    const int idir = static_cast<int>(m_dir);
+    const amrex::Box& domain = m_geom.Domain();
+    const int dom_lo_dir = domain.smallEnd(idir);
+    const int dom_hi_dir = domain.bigEnd(idir);
+    const amrex::Real vlo = m_vlo;
+    const amrex::Real vhi = m_vhi;
+    const amrex::Box dom_box = domain;
+
+#ifdef AMREX_USE_OMP
+#pragma omp parallel if (amrex::Gpu::notInLaunchRegion())
+#endif
+    for (amrex::MFIter mfi(m_mf_solution, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+        const amrex::Box& bx = mfi.growntilebox();
+        amrex::Array4<amrex::Real> const phi = m_mf_solution.array(mfi);
+        amrex::Array4<const int> const mask = m_mf_active_mask.const_array(mfi);
+        amrex::ParallelFor(bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+            amrex::IntVect iv(i, j, k);
+            if (iv[idir] < dom_lo_dir) {
+                phi(iv) = vlo;
+            } else if (iv[idir] > dom_hi_dir) {
+                phi(iv) = vhi;
+            } else if (!dom_box.contains(iv) || mask(iv) == 0) {
+                phi(iv) = 0.0;
+            }
+        });
+    }
+    m_mf_solution.FillBoundary(m_geom.periodicity());
+}
+
 bool TortuosityMLMG::solveFloat64() {
     const int idir = static_cast<int>(m_dir);
     const amrex::Box& domain = m_geom.Domain();
@@ -135,7 +185,11 @@ bool TortuosityMLMG::solveFloat64() {
     }
     op.setDomainBC(lo_bc, hi_bc);
 
-    initializeLinearRampSolution();
+    if (m_warm_start && m_has_solution) {
+        applyBoundaryGhostValues();
+    } else {
+        initializeLinearRampSolution();
+    }
     op.setLevelBC(0, &m_mf_solution);
 
     const amrex::Real length = m_geom.ProbLength(idir);
@@ -265,7 +319,11 @@ bool TortuosityMLMG::solveFloat32() {
     }
     op_f.setDomainBC(lo_bc, hi_bc);
 
-    initializeLinearRampSolution();
+    if (m_warm_start && m_has_solution) {
+        applyBoundaryGhostValues();
+    } else {
+        initializeLinearRampSolution();
+    }
     amrex::fMultiFab sol_f(m_ba, m_dm, 1, 1);
 #ifdef AMREX_USE_OMP
 #pragma omp parallel if (amrex::Gpu::notInLaunchRegion())
@@ -415,7 +473,11 @@ bool TortuosityMLMG::solveMixed() {
         }
     }
 
-    initializeLinearRampSolution();
+    if (m_warm_start && m_has_solution) {
+        applyBoundaryGhostValues();
+    } else {
+        initializeLinearRampSolution();
+    }
 
     // 1. Fine-grid-only double operator (MaxCoarseningLevel = 0 -> zero coarse levels)
     //    for exact double-precision residual evaluation r = rhs - L_double(phi).
@@ -645,6 +707,7 @@ bool TortuosityMLMG::solve() {
         writeSolutionPlotfile("tortuosity_mlmg_" + std::to_string(static_cast<int>(m_dir)));
     }
 
+    m_has_solution = true;
     return ok;
 }
 

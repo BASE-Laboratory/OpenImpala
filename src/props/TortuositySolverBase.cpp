@@ -123,6 +123,55 @@ TortuositySolverBase::TortuositySolverBase(const amrex::Geometry& geom, const am
     }
 }
 
+TortuositySolverBase::TortuositySolverBase(const amrex::Geometry& geom, const amrex::BoxArray& ba,
+                                           const amrex::DistributionMapping& dm,
+                                           const amrex::MultiFab& mf_diff_coeff_input,
+                                           const OpenImpala::Direction dir,
+                                           const std::string& resultspath, const amrex::Real vlo,
+                                           const amrex::Real vhi, int verbose, bool write_plotfile,
+                                           bool all_positive_active)
+    : m_geom(geom), m_ba(ba), m_dm(dm), m_mf_phase(ba, dm, 1, 1), m_phase(1), m_vf(1.0), m_dir(dir),
+      m_vlo(vlo), m_vhi(vhi), m_resultspath(resultspath), m_write_plotfile(write_plotfile),
+      m_verbose(verbose), m_mf_solution(ba, dm, 1, 1), m_mf_active_mask(ba, dm, 1, 1),
+      m_mf_diff_coeff(ba, dm, 1, 1) {
+    m_mf_phase.setVal(1);
+    m_mf_solution.setVal(0.0);
+    m_is_multi_phase = true;
+    setDiffCoeffField(mf_diff_coeff_input, false, all_positive_active);
+}
+
+void TortuositySolverBase::setDiffCoeffField(const amrex::MultiFab& mf_dc, bool warm_start,
+                                             bool all_positive_active) {
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(mf_dc.nComp() >= 1,
+                                     "setDiffCoeffField requires at least 1 component");
+    m_mf_diff_coeff.setVal(0.0);
+    amrex::Copy(m_mf_diff_coeff, mf_dc, 0, 0, 1, 0);
+    m_mf_diff_coeff.FillBoundary(m_geom.periodicity());
+
+    m_max_diff_coeff = m_mf_diff_coeff.max(0, 0, false);
+    if (m_max_diff_coeff <= 0.0) {
+        m_max_diff_coeff = 1.0;
+    }
+
+    if (all_positive_active) {
+        if (!m_all_cells_active) {
+            m_mf_active_mask.setVal(cell_active);
+            m_mf_active_mask.FillBoundary(m_geom.periodicity());
+            m_all_cells_active = true;
+        }
+        m_active_vf = 1.0;
+    } else {
+        m_all_cells_active = false;
+        amrex::iMultiFab mf_traversable = buildTraversableMask();
+        generateActivityMask(mf_traversable, 1, m_dir);
+    }
+
+    m_warm_start = warm_start;
+    m_first_call = true;
+    m_value = std::numeric_limits<amrex::Real>::quiet_NaN();
+    m_deff = std::numeric_limits<amrex::Real>::quiet_NaN();
+}
+
 // --- preconditionPhaseFab ---
 void TortuositySolverBase::preconditionPhaseFab() {
     BL_PROFILE("TortuositySolverBase::preconditionPhaseFab");

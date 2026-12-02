@@ -123,6 +123,40 @@ public:
         m_has_ssa_active = true;
     }
 
+    /// Summary payload for rigorous greyscale transport bounds [J^-, J^+] in a flow direction.
+    struct CertifiedBoundsJSONData {
+        Real j_lower = 0.0;
+        Real j_upper = 1.0;
+        Real primal_lower = 0.0;
+        Real primal_upper = 1.0;
+        Real phi_min = 0.0;
+        Real phi_max = 1.0;
+        Real tau_lower = 1.0;
+        bool tau_upper_finite = false;
+        Real tau_upper = 0.0;
+        Real dual_gap_rel_lower = 0.0;
+        Real dual_gap_rel_upper = 0.0;
+        Real solver_slack_lower = 0.0;
+        Real solver_slack_upper = 0.0;
+        Real eps = 0.0;
+        Real sigma_ratio = 0.0;
+        int refinement = 1;
+        Real psf_sigma_fine = 0.0;
+        int fine_nx = 0;
+        int fine_ny = 0;
+        int fine_nz = 0;
+        int coarse_nx = 0;
+        int coarse_ny = 0;
+        int coarse_nz = 0;
+        int fista_iters_lower = 0;
+        int fista_iters_upper = 0;
+    };
+
+    /// Attach certified greyscale bounds [J^-, J^+] for a flow direction ("X", "Y", "Z").
+    void setDirectionCertifiedBounds(const std::string& dir, const CertifiedBoundsJSONData& cb) {
+        m_certified_bounds[dir] = cb;
+    }
+
     /// Set summary statistics of the local 3-D diffusive flux magnitude for a direction.
     void setDirectionFluxStats(const std::string& dir, Real mean_mag, Real max_mag, Real std_mag,
                                const std::vector<Real>& hist_edges = {},
@@ -215,14 +249,21 @@ public:
         auto& results = oi["results"];
         for (const auto& [dir, ratio] : m_deff_ratios) {
             auto& dir_obj = results[dir];
+            const Real tau_pt = m_physics.tortuosityFactor(ratio, m_volume_fraction);
             dir_obj[m_physics.ratio_label] = ratio;
-            dir_obj["tortuosity"] = m_physics.tortuosityFactor(ratio, m_volume_fraction);
+            dir_obj["tortuosity"] = tau_pt;
 
             if (m_physics.bulk_property != 1.0) {
                 dir_obj[m_physics.eff_property_label] = m_physics.effectiveProperty(ratio);
             }
             if (m_physics.type == PhysicsType::ElectricalConductivity) {
                 dir_obj["formation_factor"] = m_physics.formationFactor(ratio);
+            }
+            if (m_certified_bounds.find(dir) != m_certified_bounds.end()) {
+                auto& seg_obj = dir_obj["segmented_point_estimate"];
+                seg_obj[m_physics.ratio_label] = ratio;
+                seg_obj["tortuosity"] = tau_pt;
+                seg_obj["volume_fraction"] = m_volume_fraction;
             }
             auto fs_it = m_flux_stats.find(dir);
             if (fs_it != m_flux_stats.end()) {
@@ -234,6 +275,38 @@ public:
                     fobj["histogram_edges"] = fs_it->second.histogram_edges;
                     fobj["histogram_counts"] = fs_it->second.histogram_counts;
                 }
+            }
+        }
+
+        for (const auto& [dir, cb] : m_certified_bounds) {
+            auto& cobj = results[dir]["certified_bounds"];
+            cobj["J_lower"] = cb.j_lower;
+            cobj["J_upper"] = cb.j_upper;
+            cobj["primal_lower"] = cb.primal_lower;
+            cobj["primal_upper"] = cb.primal_upper;
+            cobj["phi_bounds"] = {cb.phi_min, cb.phi_max};
+            if (cb.tau_upper_finite && std::isfinite(cb.tau_upper)) {
+                cobj["tortuosity_interval"] = {cb.tau_lower, cb.tau_upper};
+            } else {
+                cobj["tortuosity_interval"] =
+                    nlohmann::ordered_json::array({cb.tau_lower, nullptr});
+            }
+            cobj["dual_gap_rel"] = {{"lower", cb.dual_gap_rel_lower},
+                                    {"upper", cb.dual_gap_rel_upper}};
+            cobj["inexact_solver_slack"] = {{"lower", cb.solver_slack_lower},
+                                            {"upper", cb.solver_slack_upper}};
+            cobj["eps"] = cb.eps;
+            cobj["sigma_ratio"] = cb.sigma_ratio;
+            cobj["refinement"] = cb.refinement;
+            cobj["psf_sigma_fine"] = cb.psf_sigma_fine;
+            cobj["fine_grid"] = {cb.fine_nx, cb.fine_ny, cb.fine_nz};
+            cobj["coarse_grid"] = {cb.coarse_nx, cb.coarse_ny, cb.coarse_nz};
+            cobj["fista_iters"] = {{"lower", cb.fista_iters_lower},
+                                   {"upper", cb.fista_iters_upper}};
+            if (m_physics.bulk_property != 1.0) {
+                cobj[m_physics.eff_property_label + "_interval"] = {
+                    m_physics.effectiveProperty(cb.j_lower),
+                    m_physics.effectiveProperty(cb.j_upper)};
             }
         }
 
@@ -287,7 +360,7 @@ public:
 
 private:
 #ifndef OPENIMPALA_VERSION_STRING
-#define OPENIMPALA_VERSION_STRING "5.2.0"
+#define OPENIMPALA_VERSION_STRING "5.3.0"
 #endif
     static constexpr const char* OPENIMPALA_VERSION = OPENIMPALA_VERSION_STRING;
 
@@ -322,6 +395,7 @@ private:
     Real m_volume_fraction = 0.0;
     std::map<std::string, Real> m_deff_ratios;
     std::map<std::string, DirectionFluxStats> m_flux_stats;
+    std::map<std::string, CertifiedBoundsJSONData> m_certified_bounds;
 
     // BPX electrode type (empty = no BPX fragment)
     std::string m_bpx_electrode;

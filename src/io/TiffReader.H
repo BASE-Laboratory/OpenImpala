@@ -12,6 +12,7 @@
 
 #include <AMReX_REAL.H>
 #include <AMReX_Box.H>
+#include <AMReX_MultiFab.H>
 #include <AMReX_iMultiFab.H>
 
 // Forward declare TIFF - not strictly necessary now as TIFF* isn't in the
@@ -153,6 +154,9 @@ public:
      */
     void threshold(double raw_threshold, int value_if_true, int value_if_false,
                    amrex::iMultiFab& mf) const;
+
+    /** @brief Distributed read of TIFF pixel intensities normalised into [0, 1]. */
+    void readGreyscale(amrex::MultiFab& mf, double u_phase0 = 0.0, double u_phase1 = 0.0) const;
 
     // --- Metadata Getters ---
     /** @brief Returns the index space Box covering the entire image domain [0, w-1]x[0, h-1]x[0,

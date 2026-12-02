@@ -66,6 +66,15 @@ public:
                    const std::map<int, amrex::Real>& phase_coeffs = {},
                    MLMGPrecision precision = MLMGPrecision::Float64);
 
+    /** @brief Construct an MLMG solver directly from a continuous diffusivity MultiFab. */
+    TortuosityMLMG(const amrex::Geometry& geom, const amrex::BoxArray& ba,
+                   const amrex::DistributionMapping& dm, const amrex::MultiFab& mf_diff_coeff_input,
+                   const OpenImpala::Direction dir, const std::string& resultspath = ".",
+                   const amrex::Real vlo = 0.0, const amrex::Real vhi = 1.0, int verbose = 0,
+                   bool write_plotfile = false, amrex::Real eps = 1.0e-8, int maxiter = 200,
+                   int max_coarsening_level = 30, MLMGPrecision precision = MLMGPrecision::Float64,
+                   bool all_positive_active = true);
+
     ~TortuosityMLMG() override = default;
 
     // Non-copyable
@@ -78,12 +87,26 @@ public:
     MLMGPrecision getPrecision() const {
         return m_precision;
     }
+    void setSolverTolerance(amrex::Real eps) {
+        if (eps > 0.0) {
+            m_eps = eps;
+        }
+    }
+    void setMaxIterations(int maxiter) {
+        if (maxiter > 0) {
+            m_maxiter = maxiter;
+        }
+    }
+    void setUseGMRES(bool use_gmres) {
+        m_use_gmres = use_gmres;
+    }
 
     // Public for CUDA __device__ lambda compatibility
     bool solveFloat64();
     bool solveFloat32();
     bool solveMixed();
     void initializeLinearRampSolution();
+    void applyBoundaryGhostValues();
 
 private:
     amrex::Real m_eps = 1.0e-8;
@@ -92,6 +115,7 @@ private:
     bool m_use_gmres = true;
     int m_gmres_restart = 24;
     MLMGPrecision m_precision = MLMGPrecision::Float64;
+    bool m_has_solution = false;
 };
 
 } // namespace OpenImpala

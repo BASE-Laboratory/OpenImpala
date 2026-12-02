@@ -142,4 +142,92 @@ ImageData loadImage(const std::filesystem::path& filepath, const std::string& hd
     return result;
 }
 
+GreyscaleImageData loadGreyscaleImage(const std::filesystem::path& filepath,
+                                      const std::string& hdf5_dataset, int box_size,
+                                      amrex::Real u_phase0, amrex::Real u_phase1, int verbose) {
+    GreyscaleImageData result;
+    if (!std::filesystem::exists(filepath)) {
+        throw std::runtime_error("Input file does not exist: " + filepath.string());
+    }
+    if (verbose >= 1 && amrex::ParallelDescriptor::IOProcessor()) {
+        amrex::Print() << "Reading greyscale image data from: " << filepath.string() << std::endl;
+    }
+
+    std::string ext;
+    if (filepath.has_extension()) {
+        ext = filepath.extension().string();
+        std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+    } else {
+        throw std::runtime_error("File has no extension: " + filepath.string());
+    }
+
+    if (ext == ".tif" || ext == ".tiff") {
+        TiffReader reader(filepath.string());
+        if (!reader.isRead()) {
+            throw std::runtime_error("TiffReader failed to read metadata.");
+        }
+        result.domain_box = reader.box();
+        result.ba.define(result.domain_box);
+        result.ba.maxSize(box_size);
+        result.dm.define(result.ba);
+        result.mf_u.define(result.ba, result.dm, 1, 0);
+        reader.readGreyscale(result.mf_u, u_phase0, u_phase1);
+    } else if (ext == ".h5" || ext == ".hdf5") {
+        HDF5Reader reader(filepath.string(), hdf5_dataset);
+        if (!reader.isRead()) {
+            throw std::runtime_error("HDF5Reader failed to read metadata.");
+        }
+        result.domain_box = reader.box();
+        result.ba.define(result.domain_box);
+        result.ba.maxSize(box_size);
+        result.dm.define(result.ba);
+        result.mf_u.define(result.ba, result.dm, 1, 0);
+        reader.readGreyscale(result.mf_u, u_phase0, u_phase1);
+    } else if (ext == ".raw") {
+        int raw_w = 0, raw_h = 0, raw_d = 0;
+        std::string raw_dtype_str = "UINT8";
+        {
+            amrex::ParmParse pp_raw("raw");
+            pp_raw.query("width", raw_w);
+            pp_raw.query("height", raw_h);
+            pp_raw.query("depth", raw_d);
+            pp_raw.query("datatype", raw_dtype_str);
+            amrex::ParmParse pp_root;
+            if (raw_w <= 0)
+                pp_root.query("width", raw_w);
+            if (raw_h <= 0)
+                pp_root.query("height", raw_h);
+            if (raw_d <= 0)
+                pp_root.query("depth", raw_d);
+            pp_root.query("datatype", raw_dtype_str);
+        }
+        if (raw_w <= 0 || raw_h <= 0 || raw_d <= 0) {
+            throw std::runtime_error(
+                "RAW format requires positive raw.width, raw.height, and raw.depth in inputs.");
+        }
+        const RawDataType raw_dt = RawReader::parseDataType(raw_dtype_str);
+        if (raw_dt == RawDataType::UNKNOWN) {
+            throw std::runtime_error("Unsupported raw.datatype: '" + raw_dtype_str + "'.");
+        }
+        RawReader reader(filepath.string(), raw_w, raw_h, raw_d, raw_dt);
+        result.domain_box = reader.box();
+        result.ba.define(result.domain_box);
+        result.ba.maxSize(box_size);
+        result.dm.define(result.ba);
+        result.mf_u.define(result.ba, result.dm, 1, 0);
+        reader.readGreyscale(result.mf_u, u_phase0, u_phase1);
+    } else {
+        throw std::runtime_error("Unsupported greyscale file extension: " + ext +
+                                 ". Supported: .tif, .tiff, .h5, .hdf5, .raw");
+    }
+
+    amrex::RealBox rb({AMREX_D_DECL(0.0, 0.0, 0.0)},
+                      {AMREX_D_DECL(amrex::Real(result.domain_box.length(0)),
+                                    amrex::Real(result.domain_box.length(1)),
+                                    amrex::Real(result.domain_box.length(2)))});
+    amrex::Array<int, AMREX_SPACEDIM> is_periodic = {AMREX_D_DECL(0, 0, 0)};
+    result.geom.define(result.domain_box, &rb, 0, is_periodic.data());
+    return result;
+}
+
 } // namespace OpenImpala
