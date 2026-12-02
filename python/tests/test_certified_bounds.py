@@ -382,3 +382,42 @@ def test_diffusion_cli_greyscale_raw_threshold_and_phase0_alignment(tmp_path: Pa
     assert 0.20 < float(cb["J_lower"]) <= seg_deff + 1e-6
     assert seg_deff <= float(cb["J_upper"]) + 1e-6
 
+
+def test_python_cli_certify_subcommand(tmp_path: Path) -> None:
+    """openimpala certify CLI subcommand writes valid JSON certified_bounds output."""
+    import json
+    from openimpala.cli import main as cli_main
+
+    vol = np.zeros((8, 8, 8), dtype=np.float64)
+    vol[:, 2:6, 2:6] = 1.0
+    npy_path = tmp_path / "chan.npy"
+    out_json = tmp_path / "cert_out.json"
+    np.save(npy_path, vol)
+
+    rc = cli_main(
+        [
+            "certify",
+            str(npy_path),
+            "--eps",
+            "0.05",
+            "--direction",
+            "z",
+            "--sigma-ratio",
+            "0.0",
+            "--max-fista-iters",
+            "25",
+            "--check-every",
+            "25",
+            "--output",
+            str(out_json),
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(out_json.read_text())
+    cb = payload["certified_bounds"]
+    assert payload["direction"] == "Z"
+    assert cb["feasible"] is True
+    assert 0.20 < float(cb["J_lower"]) <= 0.25 + 1e-6
+    assert 0.25 <= float(cb["J_upper"]) + 1e-6
+
+
