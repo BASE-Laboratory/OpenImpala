@@ -77,6 +77,10 @@ public:
         return m_geom_unit;
     }
 
+    const amrex::GpuArray<amrex::Real, AMREX_SPACEDIM>& axisWeights() const {
+        return m_axis_weight;
+    }
+
 private:
     const amrex::MultiFab& solveWithConductivity(bool first_eval);
 
@@ -90,6 +94,7 @@ private:
     int m_inner_maxiter = 200;
     int m_verbose = 0;
     amrex::Real m_j_uniform = 1.0;
+    amrex::GpuArray<amrex::Real, AMREX_SPACEDIM> m_axis_weight{AMREX_D_DECL(1.0, 1.0, 1.0)};
     bool m_has_solved = false;
 
     amrex::MultiFab m_mf_dc;
@@ -213,6 +218,8 @@ struct CertifiedBoundsConfig {
     bool compute_lower = true;      ///< Compute certified lower bound J^-
     bool compute_upper = true;      ///< Compute certified upper bound J^+
     int verbose = 0;                ///< Verbosity level (0=silent)
+    amrex::Array<amrex::Real, AMREX_SPACEDIM> voxel_size = {
+        AMREX_D_DECL(0.0, 0.0, 0.0)}; ///< Optional (dx, dy, dz) override; <=0 uses geom_coarse
 };
 
 /** @brief Per-checkpoint FISTA convergence trace entry. */
@@ -242,6 +249,8 @@ struct EndpointBoundSummary {
 /** @brief Certified greyscale transport bounds [J^-, J^+] for a flow direction. */
 struct CertifiedBoundsResult {
     Direction direction = Direction::Z;
+    bool feasible = true;                    ///< False if Theta_eps(u) is empty (infeasible budget)
+    amrex::Real feasibility_violation = 0.0; ///< Residual min_{0<=th<=1} ||(A th - u)_+-eps||_inf
     amrex::Real eps = 0.0;
     int refinement = 1;
     amrex::Real psf_sigma_fine = 0.0;

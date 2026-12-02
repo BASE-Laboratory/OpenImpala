@@ -66,9 +66,17 @@ def build_gaussian_bin_matrix_1d(
 class Grid3D:
     """3-D finite-volume cell-centred resistor network with flow along axis 0."""
 
-    def __init__(self, shape: tuple[int, int, int]) -> None:
+    def __init__(
+        self,
+        shape: tuple[int, int, int],
+        spacing: tuple[float, float, float] = (1.0, 1.0, 1.0),
+    ) -> None:
         n0, n1, n2 = int(shape[0]), int(shape[1]), int(shape[2])
+        h0, h1, h2 = float(spacing[0]), float(spacing[1]), float(spacing[2])
+        if not (h0 > 0.0 and h1 > 0.0 and h2 > 0.0):
+            raise ValueError(f"Grid3D spacing must be positive, got {spacing!r}")
         self.shape = (n0, n1, n2)
+        self.spacing = (h0, h1, h2)
         self.n = n0 * n1 * n2
         self.J_uniform = float(n1 * n2) / float(n0)
         idx = np.arange(self.n, dtype=np.int64).reshape(shape)
@@ -76,6 +84,13 @@ class Grid3D:
         e1 = np.column_stack([idx[:, :-1, :].ravel(), idx[:, 1:, :].ravel()])
         e2 = np.column_stack([idx[:, :, :-1].ravel(), idx[:, :, 1:].ravel()])
         self.edges = np.vstack([e0, e1, e2])
+        self.edge_weights = np.concatenate(
+            [
+                np.ones(len(e0), dtype=np.float64),
+                np.full(len(e1), (h0 / h1) ** 2, dtype=np.float64),
+                np.full(len(e2), (h0 / h2) ** 2, dtype=np.float64),
+            ]
+        )
         self.top = idx[0, :, :].ravel()
         self.bot = idx[-1, :, :].ravel()
 
@@ -109,6 +124,7 @@ class EdgeNet:
         self.g = grid
         self.i = grid.edges[:, 0]
         self.j = grid.edges[:, 1]
+        self.w = grid.edge_weights
         self.T = grid.top
         self.B = grid.bot
         self.n = grid.n
@@ -147,7 +163,7 @@ class EdgeNet:
             diag_inv = 1.0 / np.maximum(L.diagonal(), 1e-30)
             M = sp.diags(diag_inv)
             x0 = self._v if self._v is not None and self._v.shape == rhs.shape else None
-            v, _ = cg(L, rhs, x0=x0, rtol=tol, atol=0.0, maxiter=max(self.pcg_maxiter, 1500), M=M)
+            v, _ = cg(L, rhs, x0=x0, rtol=tol, atol=0.0, maxiter=max(1, self.pcg_maxiter), M=M)
         self._v = v
         dv = self.Inc @ v
         J = float(
@@ -173,14 +189,15 @@ def lower_obj(
     th_c = np.clip(th, 0.0, 1.0)
     rho = th_c / s1 + (1.0 - th_c) / s2
     drho = 1.0 / s1 - 1.0 / s2
-    r = 0.5 * (rho[net.i] + rho[net.j])
-    rT = 0.5 * rho[net.T]
-    rB = 0.5 * rho[net.B]
-    v, dv, J, res = net.solve(1.0 / r, 1.0 / rT, 1.0 / rB, tol=tol, force_pcg=force_pcg)
-    w = (dv / r) ** 2 * 0.5 * drho
+    r0 = 0.5 * (rho[net.i] + rho[net.j])
+    g0 = 1.0 / r0
+    g_T = 2.0 / rho[net.T]
+    g_B = 2.0 / rho[net.B]
+    v, dv, J, res = net.solve(net.w * g0, g_T, g_B, tol=tol, force_pcg=force_pcg)
+    w = net.w * ((g0 * dv) ** 2) * 0.5 * drho
     grad = -(np.bincount(net.i, w, net.n) + np.bincount(net.j, w, net.n))
-    grad -= np.bincount(net.T, ((1.0 - v[net.T]) / rT) ** 2 * 0.5 * drho, net.n)
-    grad -= np.bincount(net.B, (v[net.B] / rB) ** 2 * 0.5 * drho, net.n)
+    grad -= np.bincount(net.T, (g_T * (1.0 - v[net.T])) ** 2 * 0.5 * drho, net.n)
+    grad -= np.bincount(net.B, (g_B * v[net.B]) ** 2 * 0.5 * drho, net.n)
     rv = net.last_r_vec
     v_opt = (rv < 0.0).astype(np.float64)
     res.cert_err = max(0.0, -2.0 * float(rv @ (v_opt - v)))
@@ -197,15 +214,16 @@ def upper_obj(
 ) -> tuple[float, np.ndarray, _Res]:
     th_c = np.clip(th, 0.0, 1.0)
     a = s2 + (s1 - s2) * th_c
-    R = 0.5 / a[net.i] + 0.5 / a[net.j]
-    RT = 0.5 / a[net.T]
-    RB = 0.5 / a[net.B]
-    v, dv, J, res = net.solve(1.0 / R, 1.0 / RT, 1.0 / RB, tol=tol, force_pcg=force_pcg)
-    q = dv / R / J
-    qT = (1.0 - v[net.T]) / RT / J
-    qB = v[net.B] / RB / J
+    R0 = 0.5 / a[net.i] + 0.5 / a[net.j]
+    g0 = 1.0 / R0
+    g_T = 2.0 * a[net.T]
+    g_B = 2.0 * a[net.B]
+    v, dv, J, res = net.solve(net.w * g0, g_T, g_B, tol=tol, force_pcg=force_pcg)
+    q_w2 = net.w * ((g0 * dv / J) ** 2)
+    qT = g_T * (1.0 - v[net.T]) / J
+    qB = g_B * v[net.B] / J
     dR = -(s1 - s2) * 0.5 / (a**2)
-    grad = (np.bincount(net.i, q**2, net.n) + np.bincount(net.j, q**2, net.n)) * dR
+    grad = (np.bincount(net.i, q_w2, net.n) + np.bincount(net.j, q_w2, net.n)) * dR
     grad += np.bincount(net.T, qT**2, net.n) * dR + np.bincount(net.B, qB**2, net.n) * dR
     amin = float(np.min(a))
     lam_min = 4.0 * amin * (np.sin(np.pi / (2.0 * net.n0)) ** 2)
@@ -251,6 +269,30 @@ def _proj_separable_polytope(
     return np.clip(x0 + sop.adj(y), 0.0, 1.0), y
 
 
+def _eval_farkas_normalized_dual(
+    sop: SeparableOperator3D,
+    y: np.ndarray,
+    lo: np.ndarray,
+    hi: np.ndarray,
+) -> float:
+    y_inf = float(np.max(np.abs(y))) if y.size > 0 else 0.0
+    if not (y_inf > 0.0 and np.isfinite(y_inf)):
+        return 0.0
+    scale = 1.0 / max(y_inf, 1.0)
+    aty = sop.adj(y)
+    best_d0 = 0.0
+    for sgn in (scale, -scale):
+        sy = sgn * y
+        val = float(
+            np.sum(np.minimum(-sgn * aty, 0.0))
+            + np.maximum(sy, 0.0) @ lo
+            + np.minimum(sy, 0.0) @ hi
+        )
+        if val > best_d0:
+            best_d0 = val
+    return best_d0
+
+
 def _separable_exact_dual_lb(
     sop: SeparableOperator3D,
     c: np.ndarray,
@@ -260,7 +302,8 @@ def _separable_exact_dual_lb(
     y_init: np.ndarray | None = None,
 ) -> tuple[float, np.ndarray]:
     m = len(lo)
-    c_scale = max(float(np.max(np.abs(c))), 1e-12)
+    c_max = float(np.max(np.abs(c))) if c.size > 0 else 0.0
+    c_scale = c_max if c_max > 0.0 else (1.0 / max(1, len(th)))
     y = np.zeros(m) if y_init is None else y_init.copy()
     best_lb = -np.inf
     best_y = y.copy()
@@ -416,6 +459,80 @@ def _build_forced_conducting_mask_3d(
     return forced
 
 
+def _solve_active_subgraph_lower(
+    grid: Grid3D,
+    active_mask_perm: np.ndarray,
+    s1: float,
+    inner_tol: float,
+    inner_maxiter: int,
+) -> tuple[bool, float, float, float]:
+    """Solve active percolating subgraph on Grid3D and return (converged, E_act, cert_err, rel_res)."""
+    act_flat = np.asarray(active_mask_perm, dtype=np.int32).ravel() != 0
+    act_nodes = np.flatnonzero(act_flat)
+    n_act = len(act_nodes)
+    if n_act == 0:
+        return False, 0.0, 0.0, 0.0
+
+    node_to_sub = np.full(grid.n, -1, dtype=np.int64)
+    node_to_sub[act_nodes] = np.arange(n_act, dtype=np.int64)
+
+    ei = grid.edges[:, 0]
+    ej = grid.edges[:, 1]
+    both_act = act_flat[ei] & act_flat[ej]
+    sub_i = node_to_sub[ei[both_act]]
+    sub_j = node_to_sub[ej[both_act]]
+    g_int = grid.edge_weights[both_act] * s1
+    m_sub = len(sub_i)
+
+    inc = sp.coo_matrix(
+        (
+            np.r_[np.ones(m_sub), -np.ones(m_sub)],
+            (np.r_[np.arange(m_sub), np.arange(m_sub)], np.r_[sub_i, sub_j]),
+        ),
+        shape=(m_sub, n_act),
+    ).tocsr()
+    L_act = (inc.T @ sp.diags(g_int) @ inc).tocsr()
+
+    top_act = node_to_sub[grid.top[act_flat[grid.top]]]
+    bot_act = node_to_sub[grid.bot[act_flat[grid.bot]]]
+    gT = 2.0 * s1
+    gB = 2.0 * s1
+
+    diag_add = np.zeros(n_act, dtype=np.float64)
+    rhs = np.zeros(n_act, dtype=np.float64)
+    np.add.at(diag_add, top_act, gT)
+    np.add.at(diag_add, bot_act, gB)
+    np.add.at(rhs, top_act, gT)
+    L_act = (L_act + sp.diags(diag_add)).tocsr()
+
+    rhs_norm = float(np.linalg.norm(rhs))
+    if rhs_norm <= 0.0:
+        return False, 0.0, 0.0, 0.0
+
+    if n_act <= 8192 and inner_maxiter >= 50:
+        v = spsolve(L_act.tocsc(), rhs)
+        r_vec = L_act @ v - rhs
+        rel_res = float(np.linalg.norm(r_vec)) / rhs_norm
+        converged = bool(np.all(np.isfinite(v)) and rel_res <= max(inner_tol * 100.0, 1e-6))
+    else:
+        diag_inv = 1.0 / np.maximum(L_act.diagonal(), 1e-30)
+        M = sp.diags(diag_inv)
+        v, info = cg(L_act, rhs, rtol=inner_tol, atol=0.0, maxiter=max(1, inner_maxiter), M=M)
+        r_vec = L_act @ v - rhs
+        rel_res = float(np.linalg.norm(r_vec)) / rhs_norm
+        converged = bool(info == 0 and np.all(np.isfinite(v)) and rel_res <= max(inner_tol * 10.0, 1e-6))
+
+    dv = inc @ v
+    E_act = float(
+        np.sum(g_int * (dv**2))
+        + gT * np.sum((1.0 - v[top_act]) ** 2)
+        + gB * np.sum(v[bot_act] ** 2)
+    )
+    v_opt = (r_vec < 0.0).astype(np.float64)
+    cert_err = max(0.0, -2.0 * float(r_vec @ (v_opt - v)))
+    return converged, E_act, cert_err, rel_res
+
+
 def solve_certified_bounds(
     u_zyx: np.ndarray,
     *,
@@ -436,16 +553,24 @@ def solve_certified_bounds(
     compute_lower: bool = True,
     compute_upper: bool = True,
     return_fields: bool = False,
+    voxel_size: tuple[float, float, float] = (1.0, 1.0, 1.0),
 ) -> dict[str, Any]:
     """Pure-Python certified greyscale bounds [J^-, J^+] on a (nz, ny, nx) array in [0, 1].
 
     ``direction`` uses NumPy axis convention: 0 -> Z, 1 -> Y, 2 -> X.
+    ``voxel_size`` is ordered ``(dz, dy, dx)``.
     """
     u_arr = np.asarray(u_zyx, dtype=np.float64)
     if u_arr.ndim != 3:
         raise ValueError(f"Expected 3-D greyscale volume, got {u_arr.ndim}-D")
     if direction not in (0, 1, 2):
         raise ValueError(f"Invalid NumPy axis direction {direction}")
+    vz_zyx = (float(voxel_size[0]), float(voxel_size[1]), float(voxel_size[2]))
+    if not all(np.isfinite(v) and v > 0.0 for v in vz_zyx):
+        raise ValueError(f"voxel_size must be positive finite (dz, dy, dx), got {voxel_size!r}")
+
+    perm_axes = [direction] + [ax for ax in (0, 1, 2) if ax != direction]
+    vz_perm = (vz_zyx[perm_axes[0]], vz_zyx[perm_axes[1]], vz_zyx[perm_axes[2]])
 
     u_perm = np.moveaxis(u_arr, direction, 0) if direction != 0 else u_arr
     c_shape = u_perm.shape
@@ -454,7 +579,7 @@ def solve_certified_bounds(
         for nc in c_shape
     ]
     sop = SeparableOperator3D(ops)
-    grid = Grid3D(sop.fine_shape)
+    grid = Grid3D(sop.fine_shape, spacing=vz_perm)
     norm_scale = grid.J_uniform * s1
 
     u_flat = u_perm.ravel()
@@ -462,13 +587,18 @@ def solve_certified_bounds(
     hi = u_flat + eps
     th_mid = np.full(grid.n, float(np.clip(np.mean(u_flat), 0.05, 0.95)), dtype=np.float64)
 
+    th_feas, y_feas = _proj_separable_polytope(sop, th_mid, lo, hi, maxiter=150)
+    As_feas = sop.fwd(th_feas)
+    feas_viol = max(0.0, float(np.max(lo - As_feas)), float(np.max(As_feas - hi)))
+    farkas_d0 = _eval_farkas_normalized_dual(sop, y_feas, lo, hi)
+    if feas_viol > 1e-6 and farkas_d0 <= 1e-10:
+        _, y_farkas = _separable_exact_dual_lb(
+            sop, np.zeros(grid.n, dtype=np.float64), th_feas, lo, hi, y_feas
+        )
+        farkas_d0 = max(farkas_d0, _eval_farkas_normalized_dual(sop, y_farkas, lo, hi))
+
     lb_pos, _ = _separable_exact_dual_lb(sop, np.full(grid.n, 1.0 / grid.n), th_mid, lo, hi)
     lb_neg, _ = _separable_exact_dual_lb(sop, np.full(grid.n, -1.0 / grid.n), th_mid, lo, hi)
-    phi_min = float(np.clip(lb_pos, 0.0, 1.0))
-    phi_max = float(np.clip(-lb_neg, 0.0, 1.0))
-
-    s2_phys = sigma_ratio * s1
-    s2_upper = s2_phys if s2_phys > 0.0 else max(upper_reg_ratio, 1e-6) * s1
 
     lower_dict: dict[str, Any] = {
         "primal_value": 0.0,
@@ -485,6 +615,48 @@ def solve_certified_bounds(
     upper_dict: dict[str, Any] = dict(lower_dict)
     theta_lo_arr: np.ndarray | None = None
     theta_hi_arr: np.ndarray | None = None
+
+    def _infeasible_return() -> dict[str, Any]:
+        for d_ep in (lower_dict, upper_dict):
+            d_ep["primal_value"] = np.nan
+            d_ep["certified"] = np.nan
+            d_ep["extensive_primal"] = np.nan
+            d_ep["extensive_certified"] = np.nan
+        infeas_out: dict[str, Any] = {
+            "feasible": False,
+            "feasibility_violation": feas_viol,
+            "j_lower": np.nan,
+            "j_upper": np.nan,
+            "phi_min": np.nan,
+            "phi_max": np.nan,
+            "tau_lower": np.nan,
+            "tau_upper_finite": False,
+            "tau_upper": None,
+            "j_uniform": grid.J_uniform,
+            "delta_truncation": 0.0,
+            "lower": lower_dict,
+            "upper": upper_dict,
+        }
+        if return_fields:
+            infeas_out["theta_lower"] = theta_lo_arr
+            infeas_out["theta_upper"] = theta_hi_arr
+        return infeas_out
+
+    dual_infeasible = (
+        (farkas_d0 > 1e-10)
+        or (lb_pos > -lb_neg + 1e-7)
+        or (lb_pos > 1.0 + 1e-7)
+        or (-lb_neg < -1e-7)
+    )
+    primal_infeasible = feas_viol > max(1e-3, 0.25 * eps + 1e-5)
+    if dual_infeasible or primal_infeasible:
+        return _infeasible_return()
+
+    phi_min = float(np.clip(lb_pos, 0.0, 1.0))
+    phi_max = float(np.clip(-lb_neg, 0.0, 1.0))
+
+    s2_phys = sigma_ratio * s1
+    s2_upper = s2_phys if s2_phys > 0.0 else max(upper_reg_ratio, 1e-6) * s1
 
     if compute_lower:
         if s2_phys > 0.0:
@@ -529,32 +701,33 @@ def solve_certified_bounds(
             forced_zyx = np.moveaxis(forced, 0, direction) if direction != 0 else forced
             if return_fields:
                 theta_lo_arr = forced_zyx.astype(np.float64)
-            percolates, active_vf, _ = pure_solver.percolation_check(
+            percolates, active_vf, active_mask_zyx = pure_solver.percolation_check(
                 forced_zyx, phase=1, direction=direction
             )
             if percolates and active_vf > 0.0:
-                res_bin = pure_solver.solve_tortuosity(
-                    forced_zyx,
-                    phase=1,
-                    direction=direction,
-                    tol=inner_tol,
-                    maxiter=max(inner_maxiter, 2000),
-                    voxel_size=(1.0, 1.0, 1.0),
-                    bc_inlet_outlet="DirichletHalfCellFace",
+                active_perm = (
+                    np.moveaxis(active_mask_zyx, direction, 0)
+                    if direction != 0
+                    else active_mask_zyx
                 )
-                deff_f = max(0.0, float(res_bin["effective_diffusivity"]))
-                lower_dict.update(
-                    {
-                        "primal_value": deff_f,
-                        "certified": deff_f,
-                        "extensive_primal": deff_f * norm_scale,
-                        "extensive_certified": deff_f * norm_scale,
-                        "dual_lb_uncorrected": deff_f * norm_scale,
-                        "solver_rel_residual": float(res_bin["residual_norm"]),
-                        "fista_iters": 1,
-                        "elapsed_s": time.time() - t_lo0,
-                    }
+                conv_b, e_act, cert_err_b, rel_res_b = _solve_active_subgraph_lower(
+                    grid, active_perm, s1, inner_tol, inner_maxiter
                 )
+                lower_dict["solver_cert_err"] = cert_err_b
+                lower_dict["solver_rel_residual"] = rel_res_b
+                lower_dict["fista_iters"] = 1
+                if conv_b:
+                    ext_cert_b = max(0.0, e_act - cert_err_b)
+                    lower_dict.update(
+                        {
+                            "primal_value": e_act / norm_scale,
+                            "certified": float(np.clip(ext_cert_b / norm_scale, 0.0, 1.0)),
+                            "extensive_primal": e_act,
+                            "extensive_certified": ext_cert_b,
+                            "dual_lb_uncorrected": e_act,
+                        }
+                    )
+                lower_dict["elapsed_s"] = time.time() - t_lo0
             else:
                 lower_dict["elapsed_s"] = time.time() - t_lo0
 
@@ -580,7 +753,10 @@ def solve_certified_bounds(
         ext_primal_hi = 1.0 / float(r_up["f"]) if float(r_up["f"]) > 0.0 else 0.0
         ext_cert_hi = 1.0 / cert_inv if cert_inv > 0.0 else np.inf
         cert_hi_norm = float(np.clip(ext_cert_hi / norm_scale, 0.0, 1.0))
-        cert_hi_norm = max(cert_hi_norm, lower_dict["certified"])
+        if compute_lower and lower_dict["certified"] > cert_hi_norm + 1e-6:
+            return _infeasible_return()
+        if compute_lower and lower_dict["certified"] > cert_hi_norm:
+            cert_hi_norm = lower_dict["certified"]
         upper_dict = {
             "primal_value": ext_primal_hi / norm_scale,
             "certified": cert_hi_norm,
@@ -608,6 +784,8 @@ def solve_certified_bounds(
         tau_hi = None
 
     out: dict[str, Any] = {
+        "feasible": True,
+        "feasibility_violation": feas_viol,
         "j_lower": j_lo,
         "j_upper": j_hi,
         "phi_min": phi_min,

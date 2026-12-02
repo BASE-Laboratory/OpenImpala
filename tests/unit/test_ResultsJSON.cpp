@@ -715,6 +715,8 @@ TEST_CASE("ResultsJSON serializes certified_bounds and segmented_point_estimate"
 
     REQUIRE(z_res.contains("certified_bounds"));
     const auto& cobj = z_res["certified_bounds"];
+    CHECK(cobj["feasible"].get<bool>() == true);
+    CHECK(cobj["feasibility_violation"].get<double>() == Approx(0.0));
     CHECK(cobj["J_lower"].get<double>() == Approx(0.0));
     CHECK(cobj["J_upper"].get<double>() == Approx(0.215));
     CHECK(cobj["phi_bounds"][0].get<double>() == Approx(0.24));
@@ -725,4 +727,50 @@ TEST_CASE("ResultsJSON serializes certified_bounds and segmented_point_estimate"
     CHECK(cobj["refinement"].get<int>() == 2);
     CHECK(cobj["fine_grid"][0].get<int>() == 64);
     CHECK(cobj["coarse_grid"][0].get<int>() == 32);
+}
+
+TEST_CASE("ResultsJSON emits null intervals when certified_bounds is infeasible",
+          "[ResultsJSON][certified_bounds][v530]") {
+    ResultsJSON writer;
+    writer.setPhysicsConfig(makeConfig("diffusion", 2.0e-9));
+    writer.setVolumeFraction(0.30);
+    writer.addDirectionResult("Z", 0.15);
+
+    ResultsJSON::CertifiedBoundsJSONData cb;
+    cb.feasible = false;
+    cb.feasibility_violation = 0.084;
+    cb.j_lower = std::numeric_limits<double>::quiet_NaN();
+    cb.j_upper = std::numeric_limits<double>::quiet_NaN();
+    cb.primal_lower = std::numeric_limits<double>::quiet_NaN();
+    cb.primal_upper = std::numeric_limits<double>::quiet_NaN();
+    cb.phi_min = std::numeric_limits<double>::quiet_NaN();
+    cb.phi_max = std::numeric_limits<double>::quiet_NaN();
+    cb.tau_lower = std::numeric_limits<double>::quiet_NaN();
+    cb.tau_upper_finite = false;
+    cb.eps = 0.002;
+    cb.sigma_ratio = 0.01;
+    cb.refinement = 1;
+    cb.psf_sigma_fine = 1.5;
+    cb.fine_nx = 16;
+    cb.fine_ny = 16;
+    cb.fine_nz = 16;
+    cb.coarse_nx = 16;
+    cb.coarse_ny = 16;
+    cb.coarse_nz = 16;
+    writer.setDirectionCertifiedBounds("Z", cb);
+
+    auto j = writer.buildJSON();
+    const auto& cobj = j["openimpala"]["results"]["Z"]["certified_bounds"];
+    CHECK(cobj["feasible"].get<bool>() == false);
+    CHECK(cobj["feasibility_violation"].get<double>() == Approx(0.084));
+    CHECK(cobj["J_lower"].is_null());
+    CHECK(cobj["J_upper"].is_null());
+    CHECK(cobj["primal_lower"].is_null());
+    CHECK(cobj["primal_upper"].is_null());
+    CHECK(cobj["phi_bounds"][0].is_null());
+    CHECK(cobj["phi_bounds"][1].is_null());
+    CHECK(cobj["tortuosity_interval"][0].is_null());
+    CHECK(cobj["tortuosity_interval"][1].is_null());
+    CHECK(cobj["EffectiveDiffusivity_interval"][0].is_null());
+    CHECK(cobj["EffectiveDiffusivity_interval"][1].is_null());
 }

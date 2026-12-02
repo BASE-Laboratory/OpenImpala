@@ -806,6 +806,8 @@ void runFlowThrough(const amrex::Geometry& geom, const amrex::BoxArray& ba,
                 geom_tort, ba, dm, *mf_u_grey, dir, cert_cfg);
 
             OpenImpala::ResultsJSON::CertifiedBoundsJSONData cb_j;
+            cb_j.feasible = cb_res.feasible;
+            cb_j.feasibility_violation = cb_res.feasibility_violation;
             cb_j.j_lower = cb_res.j_lower;
             cb_j.j_upper = cb_res.j_upper;
             cb_j.primal_lower = cb_res.lower.primal_value;
@@ -836,9 +838,16 @@ void runFlowThrough(const amrex::Geometry& geom, const amrex::BoxArray& ba,
             dir_cert_bounds[dir_char] = cb_j;
 
             if (amrex::ParallelDescriptor::IOProcessor()) {
-                amrex::Print() << "  >>> Certified D_eff/D_0 Bounds (" << dir_char << "): ["
-                               << std::fixed << std::setprecision(8) << cb_res.j_lower << ", "
-                               << cb_res.j_upper << "] <<<\n";
+                if (cb_res.feasible) {
+                    amrex::Print() << "  >>> Certified D_eff/D_0 Bounds (" << dir_char << "): ["
+                                   << std::fixed << std::setprecision(8) << cb_res.j_lower << ", "
+                                   << cb_res.j_upper << "] <<<\n";
+                } else {
+                    amrex::Print()
+                        << "  >>> Certified Bounds INFEASIBLE (" << dir_char
+                        << "): Theta_eps(u) is empty (violation=" << std::scientific
+                        << cb_res.feasibility_violation << std::defaultfloat << ") <<<\n";
+                }
             }
         }
     }
@@ -1032,11 +1041,15 @@ int main(int argc, char* argv[]) {
 
         bool io_is_greyscale = false;
         amrex::Real io_greyscale_threshold = -1.0;
+        bool has_threshold_val = false;
         bool cert_enable = false;
         amrex::Real cert_u_phase0 = 0.0;
         amrex::Real cert_u_phase1 = 0.0;
         OpenImpala::CertifiedBoundsConfig cert_cfg;
         {
+            amrex::ParmParse pp_root_chk;
+            has_threshold_val = pp_root_chk.contains("threshold_val");
+
             amrex::ParmParse pp_io("io");
             pp_io.query("is_greyscale", io_is_greyscale);
             pp_io.query("threshold", io_greyscale_threshold);
@@ -1061,6 +1074,15 @@ int main(int argc, char* argv[]) {
             pp_cert.query("time_limit", cert_cfg.time_limit);
             pp_cert.query("u_phase0", cert_u_phase0);
             pp_cert.query("u_phase1", cert_u_phase1);
+            std::vector<amrex::Real> vs_vec;
+            if (pp_cert.queryarr("voxel_size", vs_vec)) {
+                if (vs_vec.size() == 1 && vs_vec[0] > 0.0) {
+                    cert_cfg.voxel_size = {AMREX_D_DECL(vs_vec[0], vs_vec[0], vs_vec[0])};
+                } else if (vs_vec.size() >= 3 && vs_vec[0] > 0.0 && vs_vec[1] > 0.0 &&
+                           vs_vec[2] > 0.0) {
+                    cert_cfg.voxel_size = {AMREX_D_DECL(vs_vec[0], vs_vec[1], vs_vec[2])};
+                }
+            }
             cert_cfg.verbose = (main_verbose > 1) ? (main_verbose - 1) : 0;
             pp_cert.query("verbose", cert_cfg.verbose);
             if (!OpenImpala::isMLMGSolverString(main_solver_str)) {
@@ -1081,25 +1103,56 @@ int main(int argc, char* argv[]) {
                 img.domain_box = gimg.domain_box;
                 img.ba = gimg.ba;
                 img.dm = gimg.dm;
+                const amrex::Real vx =
+                    (cert_cfg.voxel_size[0] > 0.0) ? cert_cfg.voxel_size[0] : amrex::Real(1.0);
+                const amrex::Real vy =
+                    (cert_cfg.voxel_size[1] > 0.0) ? cert_cfg.voxel_size[1] : amrex::Real(1.0);
+                const amrex::Real vz =
+                    (cert_cfg.voxel_size[2] > 0.0) ? cert_cfg.voxel_size[2] : amrex::Real(1.0);
                 amrex::RealBox rb_p({AMREX_D_DECL(0.0, 0.0, 0.0)},
-                                    {AMREX_D_DECL(amrex::Real(img.domain_box.length(0)),
-                                                  amrex::Real(img.domain_box.length(1)),
-                                                  amrex::Real(img.domain_box.length(2)))});
+                                    {AMREX_D_DECL(amrex::Real(img.domain_box.length(0)) * vx,
+                                                  amrex::Real(img.domain_box.length(1)) * vy,
+                                                  amrex::Real(img.domain_box.length(2)) * vz)});
                 amrex::Array<int, AMREX_SPACEDIM> is_per_p = {AMREX_D_DECL(1, 1, 1)};
                 img.geom.define(img.domain_box, &rb_p, 0, is_per_p.data());
                 img.mf_phase.define(img.ba, img.dm, 1, 1);
-                const amrex::Real thr_u =
-                    (io_greyscale_threshold >= 0.0)
-                        ? io_greyscale_threshold
-                        : ((main_threshold_val <= 1.0) ? main_threshold_val : 0.5);
-                for (amrex::MFIter mfi(img.mf_phase, amrex::TilingIfNotGPU()); mfi.isValid();
-                     ++mfi) {
-                    const amrex::Box& bx = mfi.tilebox();
-                    const auto pa = img.mf_phase.array(mfi);
-                    const auto ua = gimg.mf_u.const_array(mfi);
-                    amrex::ParallelFor(bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
-                        pa(i, j, k, 0) = (ua(i, j, k, 0) > thr_u) ? 1 : 0;
-                    });
+
+                const bool explicit_anchors = (std::abs(cert_u_phase1 - cert_u_phase0) > 0.0);
+                amrex::Real thr_u = 0.5;
+                if (io_greyscale_threshold >= 0.0) {
+                    thr_u = io_greyscale_threshold;
+                } else if (has_threshold_val) {
+                    thr_u = static_cast<amrex::Real>(
+                        (static_cast<double>(main_threshold_val) - gimg.raw_base) *
+                        gimg.raw_inv_span);
+                }
+
+                if (!explicit_anchors && main_phase_id == 0) {
+                    // Low-intensity conducting phase (phase_id == 0): threshold raw > thr_u -> 1,
+                    // raw <= thr_u -> 0 (matching loadImage), and invert mf_u so u -> 1 on phase 0.
+                    for (amrex::MFIter mfi(img.mf_phase, amrex::TilingIfNotGPU()); mfi.isValid();
+                         ++mfi) {
+                        const amrex::Box& bx = mfi.tilebox();
+                        const auto pa = img.mf_phase.array(mfi);
+                        const auto ua = gimg.mf_u.array(mfi);
+                        amrex::ParallelFor(bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                            const amrex::Real uv = ua(i, j, k, 0);
+                            pa(i, j, k, 0) = (uv > thr_u) ? 1 : 0;
+                            ua(i, j, k, 0) = amrex::Real(1.0) - uv;
+                        });
+                    }
+                } else {
+                    const int cond_id = main_phase_id;
+                    const int non_cond_id = (main_phase_id == 0) ? 1 : 0;
+                    for (amrex::MFIter mfi(img.mf_phase, amrex::TilingIfNotGPU()); mfi.isValid();
+                         ++mfi) {
+                        const amrex::Box& bx = mfi.tilebox();
+                        const auto pa = img.mf_phase.array(mfi);
+                        const auto ua = gimg.mf_u.const_array(mfi);
+                        amrex::ParallelFor(bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                            pa(i, j, k, 0) = (ua(i, j, k, 0) > thr_u) ? cond_id : non_cond_id;
+                        });
+                    }
                 }
                 img.mf_phase.FillBoundary(img.geom.periodicity());
             } else {

@@ -2556,6 +2556,9 @@ class CertifiedBoundsResult:
     upper_details: dict[str, Any]
     theta_lower: Optional[np.ndarray] = None
     theta_upper: Optional[np.ndarray] = None
+    feasible: bool = True
+    feasibility_violation: float = 0.0
+    voxel_size: tuple[float, float, float] = (1.0, 1.0, 1.0)
 
     @property
     def interval(self) -> tuple[float, float]:
@@ -2569,19 +2572,47 @@ class CertifiedBoundsResult:
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serialisable dictionary matching C++ ``ResultsJSON.H``."""
-        return {
-            "J_lower": float(self.j_lower),
-            "J_upper": float(self.j_upper),
-            "primal_lower": float(self.primal_lower),
-            "primal_upper": float(self.primal_upper),
-            "phi_bounds": [float(self.phi_bounds[0]), float(self.phi_bounds[1])],
-            "tortuosity_interval": [
-                float(self.tortuosity_interval[0]),
+        ok = bool(
+            self.feasible and math.isfinite(self.j_lower) and math.isfinite(self.j_upper)
+        )
+        if ok:
+            tau_lo_j: Optional[float] = (
+                float(self.tortuosity_interval[0])
+                if math.isfinite(self.tortuosity_interval[0])
+                else None
+            )
+            tau_hi_j: Optional[float] = (
                 float(self.tortuosity_interval[1])
                 if self.tortuosity_interval[1] is not None
                 and math.isfinite(self.tortuosity_interval[1])
-                else None,
-            ],
+                else None
+            )
+            j_lo_j: Optional[float] = float(self.j_lower)
+            j_hi_j: Optional[float] = float(self.j_upper)
+            p_lo_j: Optional[float] = float(self.primal_lower)
+            p_hi_j: Optional[float] = float(self.primal_upper)
+            phi_j: list[Optional[float]] = [
+                float(self.phi_bounds[0]),
+                float(self.phi_bounds[1]),
+            ]
+            tau_j: list[Optional[float]] = [tau_lo_j, tau_hi_j]
+        else:
+            j_lo_j = None
+            j_hi_j = None
+            p_lo_j = None
+            p_hi_j = None
+            phi_j = [None, None]
+            tau_j = [None, None]
+
+        return {
+            "feasible": bool(self.feasible),
+            "feasibility_violation": float(self.feasibility_violation),
+            "J_lower": j_lo_j,
+            "J_upper": j_hi_j,
+            "primal_lower": p_lo_j,
+            "primal_upper": p_hi_j,
+            "phi_bounds": phi_j,
+            "tortuosity_interval": tau_j,
             "dual_gap_rel": {
                 "lower": float(self.dual_gap_rel[0]),
                 "upper": float(self.dual_gap_rel[1]),
@@ -2607,6 +2638,14 @@ class CertifiedBoundsResult:
         }
 
     def _repr_html_(self) -> str:
+        if not self.feasible:
+            return (
+                "<table>"
+                "<tr><th>Certified Metric</th><th>Value</th></tr>"
+                f"<tr><td>Feasible</td><td>False (violation={self.feasibility_violation:.4e})</td></tr>"
+                f"<tr><td>Direction / eps / k</td><td>{self.direction} / {self.eps:.4g} / {self.refinement}</td></tr>"
+                "</table>"
+            )
         tau_hi_s = (
             f"{self.tortuosity_interval[1]:.6f}"
             if self.tortuosity_interval[1] is not None
@@ -2627,14 +2666,16 @@ class CertifiedBoundsResult:
 def _extract_greyscale_array(
     data: Any,
     *,
+    voxel_size: Optional[VoxelSizeArg] = None,
     u_phase0: Optional[float] = None,
     u_phase1: Optional[float] = None,
     hdf5_dataset: str = "/data",
     zarr_array_path: Optional[str] = None,
     zarr_level: int = 0,
-) -> np.ndarray:
-    """Coerce a greyscale array, VolumeProtocol, or path into a float64 (nz, ny, nx) array in [0, 1]."""
+) -> tuple[np.ndarray, tuple[float, float, float]]:
+    """Coerce greyscale input into ``(float64_zyx_in_0_1, (dz, dy, dx))``."""
     raw: np.ndarray
+    eff_vz = voxel_size
     if isinstance(data, np.ndarray):
         raw = data
     elif isinstance(data, (str, os.PathLike)):
@@ -2649,19 +2690,50 @@ def _extract_greyscale_array(
         elif fmt == "npy":
             raw = np.load(p_str)
         elif fmt == "zarr":
-            raw, _ = read_zarr_volume(
+            raw, zarr_vz = read_zarr_volume(
                 p_str, array_path=zarr_array_path, label_key=None, level=zarr_level, threshold=None
             )
+            if eff_vz is None and zarr_vz is not None:
+                eff_vz = zarr_vz
         else:
             raise ValueError(f"Unsupported greyscale path format '{fmt}' for certify_bounds.")
-    elif hasattr(data, "primary") and hasattr(data.primary, "data"):
-        raw = np.asarray(data.primary.data)
-    elif hasattr(data, "data"):
-        raw = np.asarray(data.data)
-    elif hasattr(data, "to_numpy"):
-        raw = np.asarray(data.to_numpy())
     else:
-        raw = np.asarray(data)
+        target: Any = data
+        desc_prefix = type(data).__name__
+        if hasattr(data, "image") and hasattr(getattr(data, "image"), "data"):
+            target = getattr(data, "image")
+            desc_prefix = f"{type(data).__name__}.image"
+        elif hasattr(data, "primary") and hasattr(data.primary, "data"):
+            target = data.primary
+            desc_prefix = f"{type(data).__name__}.primary"
+
+        spacing_fn = getattr(target, "spacing_in", None)
+        if callable(spacing_fn) and hasattr(target, "data"):
+            raw = np.asarray(getattr(target, "data"))
+            if eff_vz is None:
+                try:
+                    sp_m = tuple(float(v) for v in spacing_fn("m"))
+                except UnitCalibrationError:
+                    raise
+                except Exception as exc:
+                    raise UnitCalibrationError(
+                        f"{desc_prefix} is uncalibrated ({exc}); calibrate the volume with "
+                        f"physical length units or pass voxel_size=... explicitly."
+                    ) from exc
+                if len(sp_m) != 3 or any((not math.isfinite(v) or v <= 0.0) for v in sp_m):
+                    raise UnitCalibrationError(
+                        f"{desc_prefix}.spacing_in('m') must return 3 positive finite spacings "
+                        f"(dz, dy, dx), got {sp_m!r}."
+                    )
+                eff_vz = (sp_m[0], sp_m[1], sp_m[2])
+        elif hasattr(target, "data"):
+            raw = np.asarray(target.data)
+        elif hasattr(target, "to_numpy"):
+            raw = np.asarray(target.to_numpy())
+        else:
+            raw = np.asarray(target)
+
+    vz_norm = _normalize_voxel_size(eff_vz)
 
     if raw.ndim != 3:
         raise ValueError(f"certify_bounds expects a 3-D volume (nz, ny, nx), got shape {raw.shape}")
@@ -2675,7 +2747,7 @@ def _extract_greyscale_array(
         scaled = arr_f / 65535.0
     else:
         scaled = arr_f
-    return np.ascontiguousarray(np.clip(scaled, 0.0, 1.0), dtype=np.float64)
+    return np.ascontiguousarray(np.clip(scaled, 0.0, 1.0), dtype=np.float64), vz_norm
 
 
 def certify_bounds(
@@ -2683,6 +2755,7 @@ def certify_bounds(
     *,
     eps: float = 0.05,
     direction: Union[str, "Direction"] = "z",
+    voxel_size: Optional[VoxelSizeArg] = None,
     refinement: int = 1,
     psf_sigma_fine: float = 0.0,
     psf_truncate: float = 4.0,
@@ -2729,8 +2802,9 @@ def certify_bounds(
     dir_upper = _DIR_NAMES[d_int].upper()
     numpy_axis = 2 - d_int
 
-    u_zyx = _extract_greyscale_array(
+    u_zyx, vz_zyx = _extract_greyscale_array(
         data,
+        voxel_size=voxel_size,
         u_phase0=u_phase0,
         u_phase1=u_phase1,
         hdf5_dataset=hdf5_dataset,
@@ -2767,6 +2841,7 @@ def certify_bounds(
             compute_lower=bool(compute_lower),
             compute_upper=bool(compute_upper),
             return_fields=bool(return_fields),
+            voxel_size=vz_zyx,
         )
     else:
         _core = _get_core()
@@ -2800,6 +2875,7 @@ def certify_bounds(
                 return_fields=bool(return_fields),
                 max_grid_size=int(mgs),
                 verbose=int(verbose),
+                voxel_size_zyx=vz_zyx,
             )
         )
 
@@ -2838,5 +2914,8 @@ def certify_bounds(
         upper_details=up_d,
         theta_lower=raw_out.get("theta_lower"),
         theta_upper=raw_out.get("theta_upper"),
+        feasible=bool(raw_out.get("feasible", True)),
+        feasibility_violation=float(raw_out.get("feasibility_violation", 0.0)),
+        voxel_size=vz_zyx,
     )
 

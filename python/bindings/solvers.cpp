@@ -544,10 +544,17 @@ void init_solvers(py::module_& m) {
         "eval_variational_endpoint",
         [](const py::array_t<double, py::array::c_style | py::array::forcecast>& theta_zyx,
            const std::string& endpoint, OpenImpala::Direction dir, amrex::Real s1, amrex::Real s2,
-           amrex::Real inner_tol, int inner_maxiter, bool use_hypre, int max_grid_size) {
+           amrex::Real inner_tol, int inner_maxiter, bool use_hypre, int max_grid_size,
+           std::tuple<double, double, double> voxel_size_zyx) {
             auto buf = theta_zyx.request();
             if (buf.ndim != 3) {
                 throw std::invalid_argument("theta_zyx must be a 3-D array (nz, ny, nx).");
+            }
+            const double dz = std::get<0>(voxel_size_zyx);
+            const double dy = std::get<1>(voxel_size_zyx);
+            const double dx = std::get<2>(voxel_size_zyx);
+            if (!(dx > 0.0 && dy > 0.0 && dz > 0.0)) {
+                throw std::invalid_argument("voxel_size_zyx entries must be positive.");
             }
             const int nz = static_cast<int>(buf.shape[0]);
             const int ny = static_cast<int>(buf.shape[1]);
@@ -555,8 +562,8 @@ void init_solvers(py::module_& m) {
             amrex::Box domain(amrex::IntVect(0, 0, 0), amrex::IntVect(nx - 1, ny - 1, nz - 1));
             amrex::RealBox rb(
                 {AMREX_D_DECL(0.0, 0.0, 0.0)},
-                {AMREX_D_DECL(static_cast<amrex::Real>(nx), static_cast<amrex::Real>(ny),
-                              static_cast<amrex::Real>(nz))});
+                {AMREX_D_DECL(static_cast<amrex::Real>(nx * dx), static_cast<amrex::Real>(ny * dy),
+                              static_cast<amrex::Real>(nz * dz))});
             amrex::Array<int, AMREX_SPACEDIM> is_per{AMREX_D_DECL(0, 0, 0)};
             amrex::Geometry geom(domain, &rb, amrex::CoordSys::cartesian, is_per.data());
             amrex::BoxArray ba(domain);
@@ -591,8 +598,8 @@ void init_solvers(py::module_& m) {
         },
         py::arg("theta_zyx"), py::arg("endpoint"), py::arg("dir") = OpenImpala::Direction::Z,
         py::arg("s1") = 1.0, py::arg("s2") = 1.0e-3, py::arg("inner_tol") = 1.0e-12,
-        py::arg("inner_maxiter") = 200, py::arg("use_hypre") = false,
-        py::arg("max_grid_size") = 32);
+        py::arg("inner_maxiter") = 200, py::arg("use_hypre") = false, py::arg("max_grid_size") = 32,
+        py::arg("voxel_size_zyx") = std::make_tuple(1.0, 1.0, 1.0));
 
     m.def(
         "certify_greyscale_bounds",
@@ -602,10 +609,17 @@ void init_solvers(py::module_& m) {
            amrex::Real upper_reg_ratio, int max_fista_iters, amrex::Real rtol, int check_every,
            amrex::Real inner_tol, int inner_maxiter, bool use_hypre,
            OpenImpala::SolverType hypre_solver, amrex::Real time_limit, bool compute_lower,
-           bool compute_upper, bool return_fields, int max_grid_size, int verbose) {
+           bool compute_upper, bool return_fields, int max_grid_size, int verbose,
+           std::tuple<double, double, double> voxel_size_zyx) {
             auto buf = u_zyx.request();
             if (buf.ndim != 3) {
                 throw std::invalid_argument("u_zyx must be a 3-D array of shape (nz, ny, nx).");
+            }
+            const double dz = std::get<0>(voxel_size_zyx);
+            const double dy = std::get<1>(voxel_size_zyx);
+            const double dx = std::get<2>(voxel_size_zyx);
+            if (!(dx > 0.0 && dy > 0.0 && dz > 0.0)) {
+                throw std::invalid_argument("voxel_size_zyx entries must be positive.");
             }
             const int nz = static_cast<int>(buf.shape[0]);
             const int ny = static_cast<int>(buf.shape[1]);
@@ -613,8 +627,8 @@ void init_solvers(py::module_& m) {
             amrex::Box domain(amrex::IntVect(0, 0, 0), amrex::IntVect(nx - 1, ny - 1, nz - 1));
             amrex::RealBox rb(
                 {AMREX_D_DECL(0.0, 0.0, 0.0)},
-                {AMREX_D_DECL(static_cast<amrex::Real>(nx), static_cast<amrex::Real>(ny),
-                              static_cast<amrex::Real>(nz))});
+                {AMREX_D_DECL(static_cast<amrex::Real>(nx * dx), static_cast<amrex::Real>(ny * dy),
+                              static_cast<amrex::Real>(nz * dz))});
             amrex::Array<int, AMREX_SPACEDIM> is_per{AMREX_D_DECL(0, 0, 0)};
             amrex::Geometry geom(domain, &rb, amrex::CoordSys::cartesian, is_per.data());
             amrex::BoxArray ba(domain);
@@ -643,6 +657,9 @@ void init_solvers(py::module_& m) {
             cfg.compute_lower = compute_lower;
             cfg.compute_upper = compute_upper;
             cfg.verbose = verbose;
+            cfg.voxel_size = {AMREX_D_DECL(static_cast<amrex::Real>(dx),
+                                           static_cast<amrex::Real>(dy),
+                                           static_cast<amrex::Real>(dz))};
 
             std::unique_ptr<amrex::MultiFab> mf_th_lo;
             std::unique_ptr<amrex::MultiFab> mf_th_hi;
@@ -650,9 +667,9 @@ void init_solvers(py::module_& m) {
             if (return_fields) {
                 amrex::Box dom_f = amrex::refine(domain, refinement);
                 amrex::RealBox rb_f({AMREX_D_DECL(0.0, 0.0, 0.0)},
-                                    {AMREX_D_DECL(static_cast<amrex::Real>(dom_f.length(0)),
-                                                  static_cast<amrex::Real>(dom_f.length(1)),
-                                                  static_cast<amrex::Real>(dom_f.length(2)))});
+                                    {AMREX_D_DECL(static_cast<amrex::Real>(nx * dx),
+                                                  static_cast<amrex::Real>(ny * dy),
+                                                  static_cast<amrex::Real>(nz * dz))});
                 geom_fine.define(dom_f, &rb_f, amrex::CoordSys::cartesian, is_per.data());
                 amrex::BoxArray ba_f = amrex::refine(ba, refinement);
                 mf_th_lo = std::make_unique<amrex::MultiFab>(ba_f, dm, 1, 0);
@@ -687,6 +704,8 @@ void init_solvers(py::module_& m) {
             };
 
             py::dict out;
+            out["feasible"] = res.feasible;
+            out["feasibility_violation"] = static_cast<double>(res.feasibility_violation);
             out["j_lower"] = static_cast<double>(res.j_lower);
             out["j_upper"] = static_cast<double>(res.j_upper);
             out["phi_min"] = static_cast<double>(res.phi_min);
@@ -713,5 +732,6 @@ void init_solvers(py::module_& m) {
         py::arg("use_hypre") = false, py::arg("hypre_solver") = OpenImpala::SolverType::PCG,
         py::arg("time_limit") = 1.0e9, py::arg("compute_lower") = true,
         py::arg("compute_upper") = true, py::arg("return_fields") = false,
-        py::arg("max_grid_size") = 32, py::arg("verbose") = 0);
+        py::arg("max_grid_size") = 32, py::arg("verbose") = 0,
+        py::arg("voxel_size_zyx") = std::make_tuple(1.0, 1.0, 1.0));
 }

@@ -41,7 +41,9 @@ struct GreyscaleImageData {
     amrex::Geometry geom;
     amrex::BoxArray ba;
     amrex::DistributionMapping dm;
-    amrex::MultiFab mf_u; ///< Normalised greyscale field u in [0, 1] (1 comp, 0 ghosts)
+    amrex::MultiFab mf_u;      ///< Normalised greyscale field u in [0, 1] (1 comp, 0 ghosts)
+    double raw_base = 0.0;     ///< Raw intensity mapped to u = 0
+    double raw_inv_span = 1.0; ///< Scale factor 1 / (u_phase1 - u_phase0) or 1 / default_scale
 };
 
 ImageData loadImage(const std::filesystem::path& filepath, const std::string& hdf5_dataset,
