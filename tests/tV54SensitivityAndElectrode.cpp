@@ -340,6 +340,268 @@ void testElectrodeTortuosityAnalytical() {
         requireTrue(std::isinf(et_blind_hi.value()) && et_blind_hi.effectiveDiffusivity() == 0.0,
                     "Blocked hi separator must return inf tortuosity and 0 Deff");
     }
+
+    // 4. Graded surface-area bilayer (ElectrodeSourceMode::InterfaceArea vs PoreVolume):
+    //    k < Nz/2: 100% open electrolyte reservoir (pa=1, zero solid walls in interior)
+    //    k >= Nz/2: 50% porosity symmetric Z-channels [1,0,0,1,1,0,0,1] along X so EVERY
+    //    pore voxel has identically 1 solid X-face!
+    //    Continuum exact (Nz -> inf, lateral wall area >> k=Nz/2 step tip):
+    //      open_vf = 0.75
+    //      PoreVolume(lo)    -> 5/8  = 0.625
+    //      InterfaceArea(lo) -> 15/8 = 1.875
+    //      InterfaceArea(hi) -> 3/4  = 0.750
+    {
+        const int nx = 8, ny = 8, nz = 64;
+        amrex::Box domain(amrex::IntVect(0, 0, 0), amrex::IntVect(nx - 1, ny - 1, nz - 1));
+        amrex::RealBox rb({AMREX_D_DECL(0.0, 0.0, 0.0)},
+                          {AMREX_D_DECL(2.0, 2.0, 64.0)}); // dx=dy=0.25, dz=1.0 (4:1 aspect)
+        amrex::Array<int, AMREX_SPACEDIM> is_per{AMREX_D_DECL(0, 0, 0)};
+        amrex::Geometry geom(domain, &rb, amrex::CoordSys::cartesian, is_per.data());
+        amrex::BoxArray ba(domain);
+        ba.maxSize(8);
+        amrex::DistributionMapping dm(ba);
+
+        amrex::iMultiFab mf_bi(ba, dm, 1, 1);
+        mf_bi.setVal(0);
+        for (amrex::MFIter mfi(mf_bi, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+            const amrex::Box& bx = mfi.tilebox();
+            const auto pa = mf_bi.array(mfi);
+            amrex::ParallelFor(bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                amrex::ignore_unused(j);
+                if (k < 32) {
+                    pa(i, j, k, 0) = 1;
+                } else {
+                    pa(i, j, k, 0) = (i == 0 || i == 3 || i == 4 || i == 7) ? 1 : 0;
+                }
+            });
+        }
+        mf_bi.FillBoundary(geom.periodicity());
+
+        OpenImpala::ElectrodeTortuosity et_vol_lo(
+            geom, ba, dm, mf_bi, 0.0, 1, OpenImpala::Direction::Z, true, ".", 0, false, 1.0e-11,
+            300, 30, {}, OpenImpala::MLMGPrecision::Float64,
+            OpenImpala::ElectrodeSourceMode::PoreVolume);
+        OpenImpala::ElectrodeTortuosity et_surf_lo(
+            geom, ba, dm, mf_bi, 0.0, 1, OpenImpala::Direction::Z, true, ".", 0, false, 1.0e-11,
+            300, 30, {}, OpenImpala::MLMGPrecision::Float64,
+            OpenImpala::ElectrodeSourceMode::InterfaceArea);
+        OpenImpala::ElectrodeTortuosity et_surf_hi(
+            geom, ba, dm, mf_bi, 0.0, 1, OpenImpala::Direction::Z, false, ".", 0, false, 1.0e-11,
+            300, 30, {}, OpenImpala::MLMGPrecision::Float64,
+            OpenImpala::ElectrodeSourceMode::InterfaceArea);
+        OpenImpala::ElectrodeTortuosity et_surf_mix(
+            geom, ba, dm, mf_bi, 0.0, 1, OpenImpala::Direction::Z, true, ".", 0, false, 1.0e-9, 300,
+            30, {}, OpenImpala::MLMGPrecision::Mixed,
+            OpenImpala::ElectrodeSourceMode::InterfaceArea);
+
+        requireTrue(std::abs(et_vol_lo.value() - 0.625) < 5.0e-3,
+                    "Bilayer PoreVolume(lo) != 0.625 (got " + std::to_string(et_vol_lo.value()) +
+                        ")");
+        requireTrue(std::abs(et_surf_lo.value() - 1.875) < 2.0e-2,
+                    "Bilayer InterfaceArea(lo) != 1.875 (got " +
+                        std::to_string(et_surf_lo.value()) + ")");
+        requireTrue(std::abs(et_surf_hi.value() - 0.750) < 1.5e-2,
+                    "Bilayer InterfaceArea(hi) != 0.750 (got " +
+                        std::to_string(et_surf_hi.value()) + ")");
+        requireTrue(std::abs(et_surf_mix.value() - et_surf_lo.value()) < 1.0e-6,
+                    "Bilayer InterfaceArea Mixed vs Float64 mismatch");
+    }
+}
+
+void testOutOfBoxClippingZeroGradients() {
+    const int n = 6;
+    amrex::Box domain(amrex::IntVect(0, 0, 0), amrex::IntVect(n - 1, n - 1, n - 1));
+    amrex::RealBox rb({AMREX_D_DECL(0.0, 0.0, 0.0)}, {AMREX_D_DECL(6.0, 6.0, 6.0)});
+    amrex::Array<int, AMREX_SPACEDIM> is_per{AMREX_D_DECL(0, 0, 0)};
+    amrex::Geometry geom(domain, &rb, amrex::CoordSys::cartesian, is_per.data());
+    amrex::BoxArray ba(domain);
+    ba.maxSize(4);
+    amrex::DistributionMapping dm(ba);
+
+    amrex::MultiFab mf_theta(ba, dm, 1, 0);
+    amrex::MultiFab mf_clipped(ba, dm, 1, 0);
+    amrex::MultiFab mf_out_ind(ba, dm, 1, 0);
+    amrex::MultiFab mf_g_deff(ba, dm, 1, 0);
+    amrex::MultiFab mf_g_tau(ba, dm, 1, 0);
+
+    for (amrex::MFIter mfi(mf_theta, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+        const amrex::Box& bx = mfi.tilebox();
+        const auto th = mf_theta.array(mfi);
+        const auto cl = mf_clipped.array(mfi);
+        const auto oi = mf_out_ind.array(mfi);
+        amrex::ParallelFor(bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+            amrex::Real v = 0.45 + 0.2 * std::sin(static_cast<amrex::Real>(i + j + k));
+            if (i == 0) {
+                v = 1.30; // strictly above 1
+            } else if (i == 1) {
+                v = -0.25; // strictly below 0
+            }
+            th(i, j, k, 0) = v;
+            cl(i, j, k, 0) = std::min<amrex::Real>(1.0, std::max<amrex::Real>(0.0, v));
+            oi(i, j, k, 0) = (v < 0.0 || v > 1.0) ? 1.0 : 0.0;
+        });
+    }
+
+    OpenImpala::VariationalNetworkObjective net(geom, ba, dm, OpenImpala::Direction::Z, false,
+                                                OpenImpala::SolverType::PCG, 1.0e-13, 300, 0);
+    const OpenImpala::SensitivityInterpolation laws[3] = {
+        OpenImpala::SensitivityInterpolation::Linear,
+        OpenImpala::SensitivityInterpolation::Harmonic, OpenImpala::SensitivityInterpolation::SIMP};
+    for (int idx = 0; idx < 3; ++idx) {
+        const auto ev_raw =
+            net.evalSensitivity(mf_theta, 1.0, 1.0e-6, laws[idx], 3.0, mf_g_deff, mf_g_tau);
+        amrex::MultiFab mf_dummy1(ba, dm, 1, 0);
+        amrex::MultiFab mf_dummy2(ba, dm, 1, 0);
+        const auto ev_clip =
+            net.evalSensitivity(mf_clipped, 1.0, 1.0e-6, laws[idx], 3.0, mf_dummy1, mf_dummy2);
+
+        requireTrue(std::abs(ev_raw.effective_diffusivity - ev_clip.effective_diffusivity) <
+                        1.0e-13,
+                    "Out-of-box forward D_eff differs from clipped theta");
+        requireTrue(std::abs(ev_raw.tortuosity - ev_clip.tortuosity) < 1.0e-12,
+                    "Out-of-box forward tortuosity differs from clipped theta");
+
+        // Dot product of |grad| with out-of-box indicator must be identically zero
+        amrex::MultiFab mf_abs_deff(ba, dm, 1, 0);
+        amrex::MultiFab mf_abs_tau(ba, dm, 1, 0);
+        amrex::MultiFab::Copy(mf_abs_deff, mf_g_deff, 0, 0, 1, 0);
+        amrex::MultiFab::Copy(mf_abs_tau, mf_g_tau, 0, 0, 1, 0);
+        mf_abs_deff.abs(0, 1);
+        mf_abs_tau.abs(0, 1);
+        requireTrue(dotMultiFab(mf_abs_deff, mf_out_ind) == 0.0,
+                    "Out-of-box d(D_eff)/d(theta) must be identically 0.0");
+        requireTrue(dotMultiFab(mf_abs_tau, mf_out_ind) == 0.0,
+                    "Out-of-box d(tau)/d(theta) must be identically 0.0");
+    }
+}
+
+void testCertifiedBoundsDanskinAndVoxelwiseEps() {
+    const int n = 4;
+    amrex::Box domain(amrex::IntVect(0, 0, 0), amrex::IntVect(n - 1, n - 1, n - 1));
+    amrex::RealBox rb({AMREX_D_DECL(0.0, 0.0, 0.0)}, {AMREX_D_DECL(4.0, 4.0, 4.0)});
+    amrex::Array<int, AMREX_SPACEDIM> is_per{AMREX_D_DECL(0, 0, 0)};
+    amrex::Geometry geom(domain, &rb, amrex::CoordSys::cartesian, is_per.data());
+    amrex::BoxArray ba(domain);
+    ba.maxSize(2);
+    amrex::DistributionMapping dm(ba);
+
+    amrex::MultiFab mf_u0(ba, dm, 1, 0);
+    amrex::MultiFab mf_eps0(ba, dm, 1, 0);
+    amrex::MultiFab mf_eta_u(ba, dm, 1, 0);
+    amrex::MultiFab mf_eta_eps(ba, dm, 1, 0);
+    amrex::MultiFab mf_u1(ba, dm, 1, 0);
+    amrex::MultiFab mf_eps1(ba, dm, 1, 0);
+
+    for (amrex::MFIter mfi(mf_u0, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+        const amrex::Box& bx = mfi.tilebox();
+        const auto u0 = mf_u0.array(mfi);
+        const auto e0 = mf_eps0.array(mfi);
+        const auto eu = mf_eta_u.array(mfi);
+        const auto ee = mf_eta_eps.array(mfi);
+        const auto u1 = mf_u1.array(mfi);
+        const auto e1 = mf_eps1.array(mfi);
+        amrex::ParallelFor(bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+            const amrex::Real x = (static_cast<amrex::Real>(i) + 0.5) / 4.0;
+            const amrex::Real y = (static_cast<amrex::Real>(j) + 0.5) / 4.0;
+            const amrex::Real z = (static_cast<amrex::Real>(k) + 0.5) / 4.0;
+            const amrex::Real uval = 0.55 + 0.18 * std::sin(2.7 * x + 1.4 * y) * std::cos(2.1 * z);
+            const amrex::Real eval = 0.04 + 0.025 * (0.5 + 0.5 * std::cos(1.9 * x - 2.3 * z));
+            u0(i, j, k, 0) = uval;
+            e0(i, j, k, 0) = eval;
+            eu(i, j, k, 0) = std::sin(1.3 * x - 2.1 * y + 0.9 * z);
+            ee(i, j, k, 0) = std::cos(2.2 * x + 0.8 * y - 1.5 * z);
+            u1(i, j, k, 0) = std::min<amrex::Real>(
+                0.92, std::max<amrex::Real>(0.08, uval + 0.04 * eu(i, j, k, 0)));
+            e1(i, j, k, 0) = std::max<amrex::Real>(0.015, eval + 0.01 * ee(i, j, k, 0));
+        });
+    }
+
+    OpenImpala::CertifiedBoundsConfig cfg;
+    cfg.refinement = 1;
+    cfg.psf_sigma_fine = 0.5;
+    cfg.eps = 0.05;
+    cfg.s1 = 1.0;
+    cfg.sigma_ratio = 0.05;
+    cfg.max_fista_iters = 350;
+    cfg.rtol = 1.0e-8;
+    cfg.check_every = 25;
+    cfg.inner_tol = 1.0e-13;
+    cfg.inner_maxiter = 300;
+    cfg.use_hypre = false;
+
+    amrex::MultiFab mf_d_lo_u(ba, dm, 1, 0);
+    amrex::MultiFab mf_d_lo_eps(ba, dm, 1, 0);
+    amrex::MultiFab mf_d_up_u(ba, dm, 1, 0);
+    amrex::MultiFab mf_d_up_eps(ba, dm, 1, 0);
+
+    const auto res0 = OpenImpala::CertifiedBoundsSolver::certify(
+        geom, ba, dm, mf_u0, OpenImpala::Direction::Z, cfg, nullptr, nullptr, &mf_eps0, &mf_d_lo_u,
+        &mf_d_lo_eps, &mf_d_up_u, &mf_d_up_eps);
+    requireTrue(res0.feasible && res0.j_lower > 0.0 && res0.j_lower <= res0.j_upper,
+                "Base voxelwise certified bounds failed");
+    requireTrue(mf_d_lo_eps.max(0) <= 1.0e-15, "d(J_lower)/d(eps_I) must be <= 0 everywhere");
+    requireTrue(mf_d_up_eps.min(0) >= -1.0e-15, "d(J_upper)/d(eps_I) must be >= 0 everywhere");
+
+    // 1. Exact global convex lower-supporting hyperplane check at finite step (u1, eps1)
+    const auto res1 = OpenImpala::CertifiedBoundsSolver::certify(
+        geom, ba, dm, mf_u1, OpenImpala::Direction::Z, cfg, nullptr, nullptr, &mf_eps1);
+    amrex::MultiFab mf_du(ba, dm, 1, 0);
+    amrex::MultiFab mf_deps(ba, dm, 1, 0);
+    amrex::MultiFab::Copy(mf_du, mf_u1, 0, 0, 1, 0);
+    amrex::MultiFab::Subtract(mf_du, mf_u0, 0, 0, 1, 0);
+    amrex::MultiFab::Copy(mf_deps, mf_eps1, 0, 0, 1, 0);
+    amrex::MultiFab::Subtract(mf_deps, mf_eps0, 0, 0, 1, 0);
+    const amrex::Real supp_lo =
+        res0.j_lower + dotMultiFab(mf_d_lo_u, mf_du) + dotMultiFab(mf_d_lo_eps, mf_deps);
+    requireTrue(res1.lower.primal_value >= supp_lo - 1.0e-7,
+                "Convex lower supporting hyperplane violated: J1=" +
+                    std::to_string(res1.lower.primal_value) + " < supp=" + std::to_string(supp_lo));
+
+    // 2. Directional central finite-difference check
+    const amrex::Real h = 1.0e-4;
+    amrex::MultiFab mf_up(ba, dm, 1, 0);
+    amrex::MultiFab mf_um(ba, dm, 1, 0);
+    amrex::MultiFab mf_ep(ba, dm, 1, 0);
+    amrex::MultiFab mf_em(ba, dm, 1, 0);
+    for (amrex::MFIter mfi(mf_u0, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+        const amrex::Box& bx = mfi.tilebox();
+        const auto u0 = mf_u0.const_array(mfi);
+        const auto e0 = mf_eps0.const_array(mfi);
+        const auto eu = mf_eta_u.const_array(mfi);
+        const auto ee = mf_eta_eps.const_array(mfi);
+        const auto up = mf_up.array(mfi);
+        const auto um = mf_um.array(mfi);
+        const auto ep = mf_ep.array(mfi);
+        const auto em = mf_em.array(mfi);
+        amrex::ParallelFor(bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+            up(i, j, k, 0) = u0(i, j, k, 0) + h * eu(i, j, k, 0);
+            um(i, j, k, 0) = u0(i, j, k, 0) - h * eu(i, j, k, 0);
+            ep(i, j, k, 0) = e0(i, j, k, 0) + h * ee(i, j, k, 0);
+            em(i, j, k, 0) = e0(i, j, k, 0) - h * ee(i, j, k, 0);
+        });
+    }
+    const auto resp = OpenImpala::CertifiedBoundsSolver::certify(
+        geom, ba, dm, mf_up, OpenImpala::Direction::Z, cfg, nullptr, nullptr, &mf_ep);
+    const auto resm = OpenImpala::CertifiedBoundsSolver::certify(
+        geom, ba, dm, mf_um, OpenImpala::Direction::Z, cfg, nullptr, nullptr, &mf_em);
+
+    const amrex::Real fd_lo = (resp.j_lower - resm.j_lower) / (2.0 * h);
+    const amrex::Real dk_lo =
+        dotMultiFab(mf_d_lo_u, mf_eta_u) + dotMultiFab(mf_d_lo_eps, mf_eta_eps);
+    const amrex::Real rel_lo =
+        std::abs(fd_lo - dk_lo) / std::max<amrex::Real>(std::abs(fd_lo), 1.0e-8);
+    requireTrue(rel_lo < 5.0e-3, "Danskin J_lower FD mismatch: rel=" + std::to_string(rel_lo) +
+                                     " fd=" + std::to_string(fd_lo) +
+                                     " dk=" + std::to_string(dk_lo));
+
+    const amrex::Real fd_hi = (resp.j_upper - resm.j_upper) / (2.0 * h);
+    const amrex::Real dk_hi =
+        dotMultiFab(mf_d_up_u, mf_eta_u) + dotMultiFab(mf_d_up_eps, mf_eta_eps);
+    const amrex::Real rel_hi =
+        std::abs(fd_hi - dk_hi) / std::max<amrex::Real>(std::abs(fd_hi), 1.0e-8);
+    requireTrue(rel_hi < 5.0e-3, "Danskin J_upper FD mismatch: rel=" + std::to_string(rel_hi) +
+                                     " fd=" + std::to_string(fd_hi) +
+                                     " dk=" + std::to_string(dk_hi));
 }
 
 } // namespace test_v54
@@ -349,7 +611,9 @@ int main(int argc, char* argv[]) {
     HYPRE_Init();
     {
         test_v54::testSensitivityFiniteDifference();
+        test_v54::testOutOfBoxClippingZeroGradients();
         test_v54::testElectrodeTortuosityAnalytical();
+        test_v54::testCertifiedBoundsDanskinAndVoxelwiseEps();
     }
     HYPRE_Finalize();
     amrex::Finalize();

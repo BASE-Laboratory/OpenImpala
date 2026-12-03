@@ -611,7 +611,9 @@ void init_solvers(py::module_& m) {
            amrex::Real inner_tol, int inner_maxiter, bool use_hypre,
            OpenImpala::SolverType hypre_solver, amrex::Real time_limit, bool compute_lower,
            bool compute_upper, bool return_fields, int max_grid_size, int verbose,
-           std::tuple<double, double, double> voxel_size_zyx) {
+           std::tuple<double, double, double> voxel_size_zyx,
+           std::optional<py::array_t<double, py::array::c_style | py::array::forcecast>> eps_zyx,
+           bool return_sensitivities) {
             auto buf = u_zyx.request();
             if (buf.ndim != 3) {
                 throw std::invalid_argument("u_zyx must be a 3-D array of shape (nz, ny, nx).");
@@ -638,6 +640,27 @@ void init_solvers(py::module_& m) {
 
             amrex::MultiFab mf_u(ba, dm, 1, 0);
             OpenImpala::numpy_to_multifab(u_zyx, mf_u, geom, 0);
+
+            std::unique_ptr<amrex::MultiFab> mf_eps;
+            if (eps_zyx.has_value()) {
+                auto ebuf = eps_zyx->request();
+                if (ebuf.ndim != 3 || static_cast<int>(ebuf.shape[0]) != nz ||
+                    static_cast<int>(ebuf.shape[1]) != ny ||
+                    static_cast<int>(ebuf.shape[2]) != nx) {
+                    throw std::invalid_argument("eps_zyx must match u_zyx shape (nz, ny, nx).");
+                }
+                const auto* ep = static_cast<const double*>(ebuf.ptr);
+                const py::ssize_t n_elem = ebuf.size;
+                for (py::ssize_t idx = 0; idx < n_elem; ++idx) {
+                    if (!(std::isfinite(ep[idx]) && ep[idx] >= 0.0)) {
+                        throw std::invalid_argument("eps_zyx entries must be finite and >= 0.");
+                    }
+                }
+                mf_eps = std::make_unique<amrex::MultiFab>(ba, dm, 1, 0);
+                OpenImpala::numpy_to_multifab(*eps_zyx, *mf_eps, geom, 0);
+            } else if (!(std::isfinite(eps) && eps >= 0.0)) {
+                throw std::invalid_argument("eps must be finite and >= 0.");
+            }
 
             CertifiedBoundsConfig cfg;
             cfg.refinement = refinement;
@@ -679,8 +702,28 @@ void init_solvers(py::module_& m) {
                 mf_th_hi->setVal(0.0);
             }
 
+            std::unique_ptr<amrex::MultiFab> mf_d_lo_u;
+            std::unique_ptr<amrex::MultiFab> mf_d_lo_eps;
+            std::unique_ptr<amrex::MultiFab> mf_d_up_u;
+            std::unique_ptr<amrex::MultiFab> mf_d_up_eps;
+            if (return_sensitivities) {
+                if (compute_lower) {
+                    mf_d_lo_u = std::make_unique<amrex::MultiFab>(ba, dm, 1, 0);
+                    mf_d_lo_eps = std::make_unique<amrex::MultiFab>(ba, dm, 1, 0);
+                    mf_d_lo_u->setVal(0.0);
+                    mf_d_lo_eps->setVal(0.0);
+                }
+                if (compute_upper) {
+                    mf_d_up_u = std::make_unique<amrex::MultiFab>(ba, dm, 1, 0);
+                    mf_d_up_eps = std::make_unique<amrex::MultiFab>(ba, dm, 1, 0);
+                    mf_d_up_u->setVal(0.0);
+                    mf_d_up_eps->setVal(0.0);
+                }
+            }
+
             CertifiedBoundsResult res = CertifiedBoundsSolver::certify(
-                geom, ba, dm, mf_u, dir, cfg, mf_th_lo.get(), mf_th_hi.get());
+                geom, ba, dm, mf_u, dir, cfg, mf_th_lo.get(), mf_th_hi.get(), mf_eps.get(),
+                mf_d_lo_u.get(), mf_d_lo_eps.get(), mf_d_up_u.get(), mf_d_up_eps.get());
 
             auto pack_endpoint = [](const EndpointBoundSummary& ep) {
                 py::dict d;
@@ -707,6 +750,7 @@ void init_solvers(py::module_& m) {
             py::dict out;
             out["feasible"] = res.feasible;
             out["feasibility_violation"] = static_cast<double>(res.feasibility_violation);
+            out["eps"] = static_cast<double>(res.eps);
             out["j_lower"] = static_cast<double>(res.j_lower);
             out["j_upper"] = static_cast<double>(res.j_upper);
             out["phi_min"] = static_cast<double>(res.phi_min);
@@ -723,6 +767,20 @@ void init_solvers(py::module_& m) {
                 out["theta_lower"] = OpenImpala::multifab_to_numpy(*mf_th_lo, geom_fine, 0);
                 out["theta_upper"] = OpenImpala::multifab_to_numpy(*mf_th_hi, geom_fine, 0);
             }
+            if (return_sensitivities) {
+                out["d_j_lower_d_u"] =
+                    mf_d_lo_u ? py::object(OpenImpala::multifab_to_numpy(*mf_d_lo_u, geom, 0))
+                              : py::object(py::none());
+                out["d_j_lower_d_eps"] =
+                    mf_d_lo_eps ? py::object(OpenImpala::multifab_to_numpy(*mf_d_lo_eps, geom, 0))
+                                : py::object(py::none());
+                out["d_j_upper_d_u"] =
+                    mf_d_up_u ? py::object(OpenImpala::multifab_to_numpy(*mf_d_up_u, geom, 0))
+                              : py::object(py::none());
+                out["d_j_upper_d_eps"] =
+                    mf_d_up_eps ? py::object(OpenImpala::multifab_to_numpy(*mf_d_up_eps, geom, 0))
+                                : py::object(py::none());
+            }
             return out;
         },
         py::arg("u_zyx"), py::arg("dir") = OpenImpala::Direction::Z, py::arg("eps") = 0.05,
@@ -734,7 +792,8 @@ void init_solvers(py::module_& m) {
         py::arg("time_limit") = 1.0e9, py::arg("compute_lower") = true,
         py::arg("compute_upper") = true, py::arg("return_fields") = false,
         py::arg("max_grid_size") = 32, py::arg("verbose") = 0,
-        py::arg("voxel_size_zyx") = std::make_tuple(1.0, 1.0, 1.0));
+        py::arg("voxel_size_zyx") = std::make_tuple(1.0, 1.0, 1.0), py::arg("eps_zyx") = py::none(),
+        py::arg("return_sensitivities") = false);
 
     // =========================================================================
     // ElectrodeTortuosity (blocking-electrode / symmetric-cell EIS tortuosity)
@@ -747,15 +806,27 @@ void init_solvers(py::module_& m) {
                          const std::string& results_path, int verbose, bool write_plotfile,
                          amrex::Real eps, int maxiter, int max_coarsening_level,
                          const std::map<int, amrex::Real>& phase_coeffs,
-                         OpenImpala::MLMGPrecision precision) {
+                         OpenImpala::MLMGPrecision precision, const std::string& source_mode) {
                  if (!img || !img->mf) {
                      throw std::runtime_error(
                          "Cannot construct ElectrodeTortuosity on an empty VoxelImage.");
                  }
+                 OpenImpala::ElectrodeSourceMode sm_enum =
+                     OpenImpala::ElectrodeSourceMode::PoreVolume;
+                 if (source_mode == "pore_volume" || source_mode == "volume" ||
+                     source_mode == "volumetric") {
+                     sm_enum = OpenImpala::ElectrodeSourceMode::PoreVolume;
+                 } else if (source_mode == "interface_area" || source_mode == "interface" ||
+                            source_mode == "surface_area" || source_mode == "surface") {
+                     sm_enum = OpenImpala::ElectrodeSourceMode::InterfaceArea;
+                 } else {
+                     throw std::invalid_argument(
+                         "source_mode must be 'pore_volume' or 'interface_area'.");
+                 }
                  return new ElectrodeTortuosity(img->geom, img->ba, img->dm, *(img->mf), vf, phase,
                                                 dir, inlet_is_lo, results_path, verbose,
                                                 write_plotfile, eps, maxiter, max_coarsening_level,
-                                                phase_coeffs, precision);
+                                                phase_coeffs, precision, sm_enum);
              }),
              py::arg("img"), py::arg("vf") = 0.0, py::arg("phase") = 1,
              py::arg("dir") = OpenImpala::Direction::Z, py::arg("inlet_is_lo") = true,
@@ -763,7 +834,8 @@ void init_solvers(py::module_& m) {
              py::arg("write_plotfile") = false, py::arg("eps") = 1.0e-9, py::arg("maxiter") = 200,
              py::arg("max_coarsening_level") = 30,
              py::arg("phase_coeffs") = std::map<int, amrex::Real>{},
-             py::arg("precision") = OpenImpala::MLMGPrecision::Float64, py::keep_alive<1, 2>())
+             py::arg("precision") = OpenImpala::MLMGPrecision::Float64,
+             py::arg("source_mode") = "pore_volume", py::keep_alive<1, 2>())
         .def("value", &ElectrodeTortuosity::value, py::arg("refresh") = false,
              "Compute (or return cached) dimensionless blocking-electrode tortuosity.")
         .def(
@@ -781,6 +853,13 @@ void init_solvers(py::module_& m) {
                                &ElectrodeTortuosity::deadEndVolumeFraction)
         .def_property_readonly("total_volume_fraction", &ElectrodeTortuosity::totalVolumeFraction)
         .def_property_readonly("inlet_is_lo", &ElectrodeTortuosity::inletIsLo)
+        .def_property_readonly("source_mode",
+                               [](const ElectrodeTortuosity& self) -> std::string {
+                                   return (self.sourceMode() ==
+                                           OpenImpala::ElectrodeSourceMode::InterfaceArea)
+                                              ? "interface_area"
+                                              : "pore_volume";
+                               })
         .def_property_readonly("solver_converged", &ElectrodeTortuosity::getSolverConverged)
         .def_property_readonly("residual_norm", &ElectrodeTortuosity::getSolverResidual)
         .def_property_readonly("iterations", &ElectrodeTortuosity::getSolverIterations)
@@ -872,7 +951,7 @@ void init_solvers(py::module_& m) {
             return out;
         },
         py::arg("theta_zyx"), py::arg("dir") = OpenImpala::Direction::Z, py::arg("d_high") = 1.0,
-        py::arg("d_low") = 1.0e-3, py::arg("interpolation") = "linear", py::arg("simp_power") = 3.0,
+        py::arg("d_low") = 1.0e-6, py::arg("interpolation") = "linear", py::arg("simp_power") = 3.0,
         py::arg("inner_tol") = 1.0e-11, py::arg("inner_maxiter") = 200,
         py::arg("use_hypre") = false, py::arg("hypre_solver") = OpenImpala::SolverType::PCG,
         py::arg("return_potential") = false, py::arg("max_grid_size") = 32,

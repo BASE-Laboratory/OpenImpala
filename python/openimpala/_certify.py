@@ -344,7 +344,7 @@ def fista_separable(
     obj: Any,
     sop: SeparableOperator3D,
     u: np.ndarray,
-    eps: float,
+    eps: float | np.ndarray,
     th0: np.ndarray,
     iters: int = 120,
     rtol: float = 1e-2,
@@ -357,6 +357,7 @@ def fista_separable(
     z = th.copy()
     t_fista = 1.0
     y_lb = None
+    best_y = np.zeros_like(u, dtype=np.float64)
     f_z, grad_z, res_z = obj(z)
     f_th = f_z
     best_f, best_th, best_g, best_res = f_z, th.copy(), grad_z.copy(), res_z
@@ -365,6 +366,15 @@ def fista_separable(
     best_uncorr, best_cert_err, best_rel_res = -np.inf, 0.0, float(best_res)
     hist: list[tuple[int, float, float, float, float, float]] = []
     iters_done = 0
+
+    if iters <= 0:
+        lp_lb, y_lb = _separable_exact_dual_lb(sop, best_g, best_th, lo, hi, None)
+        solver_err = float(getattr(best_res, "cert_err", 0.0))
+        best_uncorr = best_f + (lp_lb - float(best_g @ best_th))
+        best_lb = best_uncorr - solver_err
+        best_cert_err = solver_err
+        best_rel_res = float(best_res)
+        best_y = y_lb.copy()
 
     for k in range(iters):
         iters_done = k + 1
@@ -415,6 +425,7 @@ def fista_separable(
                 best_uncorr = uncorr
                 best_cert_err = solver_err
                 best_rel_res = float(best_res)
+                best_y = y_lb.copy()
             gap = (best_f - best_lb) / max(abs(best_f), 1e-12)
             hist.append((k + 1, best_f, best_lb, gap, float(best_res), time.time() - t0))
             if gap <= rtol or time.time() - t0 > time_limit:
@@ -422,6 +433,7 @@ def fista_separable(
 
     return {
         "theta": best_th,
+        "y_lb": best_y,
         "f": best_f,
         "lb": best_lb,
         "dual_lb_uncorrected": best_uncorr,
@@ -537,7 +549,7 @@ def solve_certified_bounds(
     u_zyx: np.ndarray,
     *,
     direction: int = 0,
-    eps: float = 0.05,
+    eps: float | np.ndarray = 0.05,
     refinement: int = 1,
     psf_sigma_fine: float = 0.0,
     psf_truncate: float = 4.0,
@@ -553,6 +565,7 @@ def solve_certified_bounds(
     compute_lower: bool = True,
     compute_upper: bool = True,
     return_fields: bool = False,
+    return_sensitivities: bool = False,
     voxel_size: tuple[float, float, float] = (1.0, 1.0, 1.0),
 ) -> dict[str, Any]:
     """Pure-Python certified greyscale bounds [J^-, J^+] on a (nz, ny, nx) array in [0, 1].
@@ -569,6 +582,26 @@ def solve_certified_bounds(
     if not all(np.isfinite(v) and v > 0.0 for v in vz_zyx):
         raise ValueError(f"voxel_size must be positive finite (dz, dy, dx), got {voxel_size!r}")
 
+    eps_raw = np.asarray(eps, dtype=np.float64)
+    if eps_raw.ndim == 0:
+        eps_scalar = float(eps_raw)
+        if not (np.isfinite(eps_scalar) and eps_scalar >= 0.0):
+            raise ValueError(f"eps must be finite and >= 0, got {eps!r}")
+        eps_perm_flat: float | np.ndarray = eps_scalar
+        eps_effective = eps_scalar
+        eps_max = eps_scalar
+    else:
+        if eps_raw.shape != u_arr.shape:
+            raise ValueError(
+                f"Voxelwise eps shape {eps_raw.shape} must match u shape {u_arr.shape}"
+            )
+        if not (np.all(np.isfinite(eps_raw)) and np.all(eps_raw >= 0.0)):
+            raise ValueError("Voxelwise eps entries must all be finite and >= 0")
+        eps_perm = np.moveaxis(eps_raw, direction, 0) if direction != 0 else eps_raw
+        eps_perm_flat = eps_perm.ravel()
+        eps_effective = float(np.mean(eps_perm_flat)) if eps_perm_flat.size > 0 else 0.0
+        eps_max = float(np.max(eps_perm_flat)) if eps_perm_flat.size > 0 else 0.0
+
     perm_axes = [direction] + [ax for ax in (0, 1, 2) if ax != direction]
     vz_perm = (vz_zyx[perm_axes[0]], vz_zyx[perm_axes[1]], vz_zyx[perm_axes[2]])
 
@@ -583,8 +616,8 @@ def solve_certified_bounds(
     norm_scale = grid.J_uniform * s1
 
     u_flat = u_perm.ravel()
-    lo = u_flat - eps
-    hi = u_flat + eps
+    lo = u_flat - eps_perm_flat
+    hi = u_flat + eps_perm_flat
     th_mid = np.full(grid.n, float(np.clip(np.mean(u_flat), 0.05, 0.95)), dtype=np.float64)
 
     th_feas, y_feas = _proj_separable_polytope(sop, th_mid, lo, hi, maxiter=150)
@@ -597,8 +630,12 @@ def solve_certified_bounds(
         )
         farkas_d0 = max(farkas_d0, _eval_farkas_normalized_dual(sop, y_farkas, lo, hi))
 
-    lb_pos, _ = _separable_exact_dual_lb(sop, np.full(grid.n, 1.0 / grid.n), th_mid, lo, hi)
-    lb_neg, _ = _separable_exact_dual_lb(sop, np.full(grid.n, -1.0 / grid.n), th_mid, lo, hi)
+    lb_pos, y_phi_pos = _separable_exact_dual_lb(
+        sop, np.full(grid.n, 1.0 / grid.n), th_mid, lo, hi
+    )
+    lb_neg, y_phi_neg = _separable_exact_dual_lb(
+        sop, np.full(grid.n, -1.0 / grid.n), th_mid, lo, hi
+    )
 
     lower_dict: dict[str, Any] = {
         "primal_value": 0.0,
@@ -616,6 +653,10 @@ def solve_certified_bounds(
     theta_lo_arr: np.ndarray | None = None
     theta_hi_arr: np.ndarray | None = None
 
+    def _to_zyx(coarse_flat: np.ndarray) -> np.ndarray:
+        arr_3d = coarse_flat.reshape(c_shape)
+        return np.ascontiguousarray(np.moveaxis(arr_3d, 0, direction)) if direction != 0 else arr_3d
+
     def _infeasible_return() -> dict[str, Any]:
         for d_ep in (lower_dict, upper_dict):
             d_ep["primal_value"] = np.nan
@@ -625,6 +666,7 @@ def solve_certified_bounds(
         infeas_out: dict[str, Any] = {
             "feasible": False,
             "feasibility_violation": feas_viol,
+            "eps": eps_effective,
             "j_lower": np.nan,
             "j_upper": np.nan,
             "phi_min": np.nan,
@@ -640,6 +682,12 @@ def solve_certified_bounds(
         if return_fields:
             infeas_out["theta_lower"] = theta_lo_arr
             infeas_out["theta_upper"] = theta_hi_arr
+        if return_sensitivities:
+            nan_c = np.full(u_arr.shape, np.nan, dtype=np.float64)
+            infeas_out["d_j_lower_d_u"] = nan_c.copy() if compute_lower else None
+            infeas_out["d_j_lower_d_eps"] = nan_c.copy() if compute_lower else None
+            infeas_out["d_j_upper_d_u"] = nan_c.copy() if compute_upper else None
+            infeas_out["d_j_upper_d_eps"] = nan_c.copy() if compute_upper else None
         return infeas_out
 
     dual_infeasible = (
@@ -648,7 +696,7 @@ def solve_certified_bounds(
         or (lb_pos > 1.0 + 1e-7)
         or (-lb_neg < -1e-7)
     )
-    primal_infeasible = feas_viol > max(1e-3, 0.25 * eps + 1e-5)
+    primal_infeasible = feas_viol > max(1e-3, 0.25 * eps_max + 1e-5)
     if dual_infeasible or primal_infeasible:
         return _infeasible_return()
 
@@ -658,29 +706,43 @@ def solve_certified_bounds(
     s2_phys = sigma_ratio * s1
     s2_upper = s2_phys if s2_phys > 0.0 else max(upper_reg_ratio, 1e-6) * s1
 
+    d_j_lo_u: np.ndarray | None = (
+        np.zeros(u_arr.shape, dtype=np.float64) if (return_sensitivities and compute_lower) else None
+    )
+    d_j_lo_eps: np.ndarray | None = (
+        np.zeros(u_arr.shape, dtype=np.float64) if (return_sensitivities and compute_lower) else None
+    )
+    d_j_up_u: np.ndarray | None = (
+        np.zeros(u_arr.shape, dtype=np.float64) if (return_sensitivities and compute_upper) else None
+    )
+    d_j_up_eps: np.ndarray | None = (
+        np.zeros(u_arr.shape, dtype=np.float64) if (return_sensitivities and compute_upper) else None
+    )
+
     if compute_lower:
         if s2_phys > 0.0:
             net_lo = EdgeNet(grid, pcg_maxiter=inner_maxiter)
-            rho_max = max(
-                phi_min / s1 + (1.0 - phi_min) / s2_phys,
-                phi_max / s1 + (1.0 - phi_max) / s2_phys,
-            )
+            rho_at_min = phi_min / s1 + (1.0 - phi_min) / s2_phys
+            rho_at_max = phi_max / s1 + (1.0 - phi_max) / s2_phys
+            rho_max = max(rho_at_min, rho_at_max)
             reuss_lb = grid.J_uniform / rho_max
             r_lo = fista_separable(
                 lambda t: lower_obj(net_lo, t, s1, s2_phys, tol=inner_tol),
                 sop,
                 u_flat,
-                eps,
+                eps_perm_flat,
                 th_mid,
                 iters=max_fista_iters,
                 rtol=rtol,
                 check_every=check_every,
                 time_limit=time_limit,
             )
-            ext_cert_lo = max(float(r_lo["lb"]), reuss_lb)
+            fista_ext_lo = float(r_lo["lb"])
+            ext_cert_lo = max(fista_ext_lo, reuss_lb)
+            raw_j_lo = ext_cert_lo / norm_scale
             lower_dict = {
                 "primal_value": float(r_lo["f"]) / norm_scale,
-                "certified": float(np.clip(ext_cert_lo / norm_scale, 0.0, 1.0)),
+                "certified": float(np.clip(raw_j_lo, 0.0, 1.0)),
                 "extensive_primal": float(r_lo["f"]),
                 "extensive_certified": ext_cert_lo,
                 "dual_lb_uncorrected": float(r_lo["dual_lb_uncorrected"]),
@@ -693,6 +755,22 @@ def solve_certified_bounds(
             if return_fields:
                 th_3d = r_lo["theta"].reshape(sop.fine_shape)
                 theta_lo_arr = np.moveaxis(th_3d, 0, direction) if direction != 0 else th_3d
+            if return_sensitivities and 0.0 < raw_j_lo < 1.0:
+                if fista_ext_lo >= reuss_lb:
+                    y_lo = np.asarray(r_lo["y_lb"], dtype=np.float64)
+                    inv_ns = 1.0 / norm_scale
+                    d_j_lo_u = _to_zyx(inv_ns * y_lo)
+                    d_j_lo_eps = _to_zyx(-inv_ns * np.abs(y_lo))
+                else:
+                    dj_dphi = -((1.0 / s1) - (1.0 / s2_phys)) / (s1 * (rho_max**2))
+                    if rho_at_min >= rho_at_max:
+                        if 0.0 < lb_pos < 1.0:
+                            d_j_lo_u = _to_zyx(dj_dphi * y_phi_pos)
+                            d_j_lo_eps = _to_zyx(-dj_dphi * np.abs(y_phi_pos))
+                    else:
+                        if 0.0 < -lb_neg < 1.0:
+                            d_j_lo_u = _to_zyx(-dj_dphi * y_phi_neg)
+                            d_j_lo_eps = _to_zyx(dj_dphi * np.abs(y_phi_neg))
         else:
             from . import _solver as pure_solver
 
@@ -733,29 +811,31 @@ def solve_certified_bounds(
 
     if compute_upper:
         net_up = EdgeNet(grid, pcg_maxiter=inner_maxiter)
-        a_max = max(
-            s2_upper + (s1 - s2_upper) * phi_min,
-            s2_upper + (s1 - s2_upper) * phi_max,
-        )
+        a_at_min = s2_upper + (s1 - s2_upper) * phi_min
+        a_at_max = s2_upper + (s1 - s2_upper) * phi_max
+        a_max = max(a_at_min, a_at_max)
         voigt_inv_lb = 1.0 / (grid.J_uniform * max(a_max, 1e-30))
         r_up = fista_separable(
             lambda t: upper_obj(net_up, t, s1, s2_upper, tol=inner_tol),
             sop,
             u_flat,
-            eps,
+            eps_perm_flat,
             th_mid,
             iters=max_fista_iters,
             rtol=rtol,
             check_every=check_every,
             time_limit=time_limit,
         )
-        cert_inv = max(float(r_up["lb"]), voigt_inv_lb)
+        fista_ext_inv = float(r_up["lb"])
+        cert_inv = max(fista_ext_inv, voigt_inv_lb)
         ext_primal_hi = 1.0 / float(r_up["f"]) if float(r_up["f"]) > 0.0 else 0.0
         ext_cert_hi = 1.0 / cert_inv if cert_inv > 0.0 else np.inf
-        cert_hi_norm = float(np.clip(ext_cert_hi / norm_scale, 0.0, 1.0))
+        raw_j_up = ext_cert_hi / norm_scale
+        cert_hi_norm = float(np.clip(raw_j_up, 0.0, 1.0))
         if compute_lower and lower_dict["certified"] > cert_hi_norm + 1e-6:
             return _infeasible_return()
-        if compute_lower and lower_dict["certified"] > cert_hi_norm:
+        clamped_to_lower = bool(compute_lower and lower_dict["certified"] > cert_hi_norm)
+        if clamped_to_lower:
             cert_hi_norm = lower_dict["certified"]
         upper_dict = {
             "primal_value": ext_primal_hi / norm_scale,
@@ -772,6 +852,27 @@ def solve_certified_bounds(
         if return_fields:
             th_3d = r_up["theta"].reshape(sop.fine_shape)
             theta_hi_arr = np.moveaxis(th_3d, 0, direction) if direction != 0 else th_3d
+        if (
+            return_sensitivities
+            and cert_inv > 0.0
+            and 0.0 < raw_j_up < 1.0
+            and not clamped_to_lower
+        ):
+            if fista_ext_inv >= voigt_inv_lb:
+                y_up = np.asarray(r_up["y_lb"], dtype=np.float64)
+                pos_scale = norm_scale * (raw_j_up**2)
+                d_j_up_u = _to_zyx(-pos_scale * y_up)
+                d_j_up_eps = _to_zyx(pos_scale * np.abs(y_up))
+            else:
+                dj_dphi = (s1 - s2_upper) / s1
+                if a_at_max >= a_at_min:
+                    if 0.0 < -lb_neg < 1.0:
+                        d_j_up_u = _to_zyx(-dj_dphi * y_phi_neg)
+                        d_j_up_eps = _to_zyx(dj_dphi * np.abs(y_phi_neg))
+                else:
+                    if 0.0 < lb_pos < 1.0:
+                        d_j_up_u = _to_zyx(dj_dphi * y_phi_pos)
+                        d_j_up_eps = _to_zyx(-dj_dphi * np.abs(y_phi_pos))
 
     j_lo = lower_dict["certified"]
     j_hi = upper_dict["certified"] if compute_upper else 1.0
@@ -786,6 +887,7 @@ def solve_certified_bounds(
     out: dict[str, Any] = {
         "feasible": True,
         "feasibility_violation": feas_viol,
+        "eps": eps_effective,
         "j_lower": j_lo,
         "j_upper": j_hi,
         "phi_min": phi_min,
@@ -801,6 +903,11 @@ def solve_certified_bounds(
     if return_fields:
         out["theta_lower"] = theta_lo_arr
         out["theta_upper"] = theta_hi_arr
+    if return_sensitivities:
+        out["d_j_lower_d_u"] = d_j_lo_u
+        out["d_j_lower_d_eps"] = d_j_lo_eps
+        out["d_j_upper_d_u"] = d_j_up_u
+        out["d_j_upper_d_eps"] = d_j_up_eps
     return out
 
 
@@ -808,7 +915,7 @@ def eval_sensitivity_pure(
     theta_zyx: np.ndarray,
     direction: int = 0,
     d_high: float = 1.0,
-    d_low: float = 1.0e-3,
+    d_low: float = 1.0e-6,
     interpolation: str = "linear",
     simp_power: float = 3.0,
     inner_tol: float = 1.0e-11,
@@ -839,8 +946,6 @@ def eval_sensitivity_pure(
 
     if direction != 0:
         th_ord = np.ascontiguousarray(np.moveaxis(th_arr, direction, 0))
-        sp_arr = np.moveaxis(np.empty((1, 1, 1)), direction, 0)
-        del sp_arr
         axes_perm = [direction] + [ax for ax in range(3) if ax != direction]
         sp_ord = (
             float(voxel_size_zyx[axes_perm[0]]),
@@ -862,7 +967,9 @@ def eval_sensitivity_pure(
     s1 = float(d_high) / d_scale
     s0 = float(d_low) / d_scale
 
-    th_c = np.clip(th_ord.ravel(), 0.0, 1.0)
+    th_raw = th_ord.ravel()
+    in_box = (th_raw >= 0.0) & (th_raw <= 1.0)
+    th_c = np.clip(th_raw, 0.0, 1.0)
     mean_theta = float(np.mean(th_c)) if th_c.size > 0 else 0.0
 
     if interp_key == "linear":
@@ -883,6 +990,8 @@ def eval_sensitivity_pure(
             dc = s0 + (s1 - s0) * (th_pm1 * th_c)
             ddc = simp_power * (s1 - s0) * th_pm1
 
+    ddc = np.where(in_box, ddc, 0.0)
+
     g0 = 2.0 * dc[net.i] * dc[net.j] / np.maximum(dc[net.i] + dc[net.j], 1e-300)
     g_T = 2.0 * dc[net.T]
     g_B = 2.0 * dc[net.B]
@@ -901,7 +1010,8 @@ def eval_sensitivity_pure(
 
     inv_nvox = 1.0 / float(net.n) if net.n > 0 else 0.0
     if deff > 0.0:
-        g_tau_flat = (float(d_high) / deff) * (inv_nvox - (mean_theta / deff) * g_deff_flat)
+        d_mean_th = np.where(in_box, inv_nvox, 0.0)
+        g_tau_flat = (float(d_high) / deff) * (d_mean_th - (mean_theta / deff) * g_deff_flat)
     else:
         g_tau_flat = np.zeros_like(g_deff_flat)
 

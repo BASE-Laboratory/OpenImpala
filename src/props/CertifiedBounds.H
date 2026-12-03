@@ -51,12 +51,12 @@ enum class SensitivityInterpolation {
 /** @brief Result of exact discrete self-adjoint Fréchet sensitivity evaluation. */
 struct SensitivityEval {
     amrex::Real effective_diffusivity = 0.0; ///< Effective diffusivity D_eff(theta)
-    amrex::Real tortuosity = 0.0;            ///< Tortuosity d_high * mean(theta) / D_eff(theta)
-    amrex::Real mean_theta = 0.0;            ///< Domain-averaged indicator mean(theta)
-    amrex::Real dirichlet_energy = 0.0;      ///< Extensive Dirichlet energy J(theta, v)
-    amrex::Real rel_residual = 0.0;          ///< ||L v - b||_2 / ||b||_2
-    int solver_iterations = 0;               ///< Linear solver iteration count
-    bool solver_converged = false;           ///< Linear solver convergence flag
+    amrex::Real tortuosity = 0.0;       ///< Bulk density tortuosity d_high * mean(theta) / D_eff
+    amrex::Real mean_theta = 0.0;       ///< Domain-averaged clipped indicator mean(theta)
+    amrex::Real dirichlet_energy = 0.0; ///< Extensive Dirichlet energy J(theta, v)
+    amrex::Real rel_residual = 0.0;     ///< ||L v - b||_2 / ||b||_2
+    int solver_iterations = 0;          ///< Linear solver iteration count
+    bool solver_converged = false;      ///< Linear solver convergence flag
 };
 
 /** @brief Evaluates the Reuss lower-endpoint and Voigt upper-endpoint variational network
@@ -87,16 +87,19 @@ public:
     VariationalEval evalUpper(const amrex::MultiFab& mf_theta, amrex::Real s1, amrex::Real s2,
                               amrex::MultiFab& mf_grad);
 
-    /** @brief Evaluate effective diffusivity, tortuosity, and their exact discrete Fréchet
-     *  derivatives d(D_eff)/d(theta_p) and d(tau)/d(theta_p) in a single self-adjoint PDE solve.
+    /** @brief Evaluate effective diffusivity, bulk tortuosity, and their exact discrete Fréchet
+     *  derivatives d(D_eff)/d(theta_p) and d(tau_bulk)/d(theta_p) in a single self-adjoint solve.
      *
-     *  @param mf_theta          Cellwise phase indicator / density field in [0, 1] (1 comp).
+     *  Inputs outside ``[0, 1]`` are clamped via ``clip(theta_p, 0, 1)`` with exact chain-rule
+     *  zero gradients wherever ``theta_p < 0`` or ``theta_p > 1``.
+     *
+     *  @param mf_theta          Cellwise phase indicator / density field (1 comp).
      *  @param d_high            Diffusivity at theta = 1 (must be > 0).
      *  @param d_low             Background / contrast diffusivity at theta = 0 (must be > 0).
      *  @param interp            Cellwise interpolation law (Linear, Harmonic, or SIMP).
      *  @param simp_power        SIMP exponent p >= 1 when interp == SIMP.
      *  @param mf_d_deff         Output MultiFab populated with d(D_eff) / d(theta_p).
-     *  @param mf_d_tau          Output MultiFab populated with d(tau) / d(theta_p).
+     *  @param mf_d_tau          Output MultiFab populated with d(tau_bulk) / d(theta_p).
      *  @param mf_potential_out  Optional output MultiFab populated with the potential field v.
      *  @return Scalar transport and solver diagnostics.
      */
@@ -330,13 +333,33 @@ public:
                                             bool use_y_init = false, int maxiter_per_stage = 140);
 
     /** @brief Compute certified lower and upper effective-diffusivity bounds for ``mf_u`` in ``[0,
-     * 1]``.
+     * 1]``, optionally with spatially varying error budget ``mf_eps_map`` and Danskin subgradients.
+     *
+     *  @param geom_coarse              Coarse grid geometry.
+     *  @param ba_coarse                Coarse grid BoxArray.
+     *  @param dm_coarse                MPI DistributionMapping.
+     *  @param mf_u                     Coarse greyscale field u in [0, 1] (1 comp).
+     *  @param dir                      Flow axis (X, Y, or Z).
+     *  @param cfg                      Certification parameters.
+     *  @param mf_theta_lower_out       Optional fine MultiFab filled with worst-case theta^-.
+     *  @param mf_theta_upper_out       Optional fine MultiFab filled with best-case theta^+.
+     *  @param mf_eps_map               Optional coarse MultiFab of voxelwise eps_I >= 0.
+     *  @param mf_d_j_lower_d_u_out     Optional coarse MultiFab filled with d(j_lower)/d(u_I).
+     *  @param mf_d_j_lower_d_eps_out   Optional coarse MultiFab filled with d(j_lower)/d(eps_I).
+     *  @param mf_d_j_upper_d_u_out     Optional coarse MultiFab filled with d(j_upper)/d(u_I).
+     *  @param mf_d_j_upper_d_eps_out   Optional coarse MultiFab filled with d(j_upper)/d(eps_I).
+     *  @return Certified bounds summary.
      */
     static CertifiedBoundsResult
     certify(const amrex::Geometry& geom_coarse, const amrex::BoxArray& ba_coarse,
             const amrex::DistributionMapping& dm_coarse, const amrex::MultiFab& mf_u, Direction dir,
             const CertifiedBoundsConfig& cfg, amrex::MultiFab* mf_theta_lower_out = nullptr,
-            amrex::MultiFab* mf_theta_upper_out = nullptr);
+            amrex::MultiFab* mf_theta_upper_out = nullptr,
+            const amrex::MultiFab* mf_eps_map = nullptr,
+            amrex::MultiFab* mf_d_j_lower_d_u_out = nullptr,
+            amrex::MultiFab* mf_d_j_lower_d_eps_out = nullptr,
+            amrex::MultiFab* mf_d_j_upper_d_u_out = nullptr,
+            amrex::MultiFab* mf_d_j_upper_d_eps_out = nullptr);
 };
 
 } // namespace OpenImpala

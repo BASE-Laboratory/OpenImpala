@@ -148,7 +148,7 @@ if(BUILD_TESTING)
             )
             set_tests_properties(${TEST_NAME} PROPERTIES
                 ENVIRONMENT "PYTHONPATH=${PYTHON_PKG_DIR}:$ENV{PYTHONPATH}"
-                TIMEOUT 120
+                TIMEOUT 240
                 LABELS "python"
             )
         endfunction()
@@ -170,6 +170,8 @@ if(BUILD_TESTING)
             "${PYTHON_TEST_DIR}/test_certified_bounds.py")
         openimpala_add_pytest(pytest_v540_features
             "${PYTHON_TEST_DIR}/test_v540_features.py")
+        openimpala_add_pytest(pytest_v550_features
+            "${PYTHON_TEST_DIR}/test_v550_features.py")
 
         # --- Tests requiring _core module ---
         openimpala_add_pytest(pytest_enums

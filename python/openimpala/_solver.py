@@ -1131,17 +1131,28 @@ def solve_electrode_tortuosity(
     voxel_size: tuple[float, float, float] = (1.0, 1.0, 1.0),
     phase_diffusivities: Optional[Mapping[int, float]] = None,
     return_field: bool = True,
+    source_mode: str = "pore_volume",
 ) -> dict:
     """Compute blocking-electrode / reaction-source tortuosity along NumPy axis *direction*.
 
-    Models symmetric-cell EIS / uniform volumetric reaction with half-cell Dirichlet
-    ``u = 0`` at the open separator face (index ``0`` when ``inlet_is_lo=True``, else
-    ``shape[direction] - 1``) and zero-flux Neumann on the blocking collector and lateral
-    faces, evaluated over the 6-connected cluster reachable from the separator face alone.
+    Models symmetric-cell EIS / uniform volumetric or interfacial reaction with half-cell
+    Dirichlet ``u = 0`` at the open separator face (index ``0`` when ``inlet_is_lo=True``,
+    else ``shape[direction] - 1``) and zero-flux Neumann on the blocking collector and
+    lateral faces, evaluated over the 6-connected cluster reachable from the separator face.
     """
     data = np.ascontiguousarray(data, dtype=np.int32)
     if data.ndim != 3:
         raise ValueError(f"Expected 3-D array, got shape {data.shape}")
+
+    sm_key = source_mode.strip().lower()
+    if sm_key in ("pore_volume", "volume", "volumetric"):
+        sm_key = "pore_volume"
+    elif sm_key in ("interface_area", "interface", "surface_area", "surface"):
+        sm_key = "interface_area"
+    else:
+        raise ValueError(
+            f"source_mode must be 'pore_volume' or 'interface_area', got {source_mode!r}"
+        )
 
     dx = (float(voxel_size[0]), float(voxel_size[1]), float(voxel_size[2]))
     if any(h <= 0.0 for h in dx):
@@ -1170,6 +1181,7 @@ def solve_electrode_tortuosity(
             "through_volume_fraction": 0.0,
             "dead_end_volume_fraction": 0.0,
             "total_volume_fraction": total_vf,
+            "source_mode": sm_key,
             "solver_converged": True,
             "iterations": 0,
             "residual_norm": 0.0,
@@ -1197,6 +1209,7 @@ def solve_electrode_tortuosity(
             "through_volume_fraction": 0.0,
             "dead_end_volume_fraction": 0.0,
             "total_volume_fraction": total_vf,
+            "source_mode": sm_key,
             "solver_converged": True,
             "iterations": 0,
             "residual_norm": 0.0,
@@ -1211,21 +1224,57 @@ def solve_electrode_tortuosity(
     through_vf = float(through_cells) / float(n_tot)
     dead_end_vf = max(0.0, open_vf - through_vf)
 
-    diff_coeff = np.where(open_mask == 1, raw_diff, 0.0)
-    d_scale = float(np.max(diff_coeff))
-    if d_scale <= 0.0:
-        d_scale = 1.0
-    diff_nd = (diff_coeff / d_scale).ravel()
-
     h_dir = dx[direction]
+    h_nd = [dx[ax] / h_dir for ax in range(3)]
+    vol_nd = h_nd[0] * h_nd[1] * h_nd[2]
+    face_area_nd = [vol_nd / h_nd[ax] for ax in range(3)]
     dxinv2_nd = [(h_dir / dx[ax]) ** 2 for ax in range(3)]
     n_dir = shape[direction]
     src_nd = 1.0 / float(n_dir * n_dir)
 
     mask_flat = open_mask.ravel()
+    cond_flat = conducting_mask.ravel()
     indices = np.arange(n_tot)
     i3d = np.unravel_index(indices, shape)
     is_active = mask_flat == 1
+    active_idx = indices[is_active]
+    strides = [shape[1] * shape[2], shape[2], 1]
+
+    if sm_key == "pore_volume":
+        w_active = np.ones(len(active_idx), dtype=np.float64)
+    else:
+        w_raw = np.zeros(len(active_idx), dtype=np.float64)
+        for axis in range(3):
+            for delta, stride in ((-1, -strides[axis]), (+1, +strides[axis])):
+                coord = i3d[axis][active_idx] + delta
+                in_bounds = (coord >= 0) & (coord < shape[axis])
+                valid_nbr = active_idx[in_bounds] + stride
+                is_solid_nbr = np.zeros(len(active_idx), dtype=bool)
+                is_solid_nbr[in_bounds] = ~cond_flat[valid_nbr]
+                w_raw[is_solid_nbr] += face_area_nd[axis]
+        sum_w = float(np.sum(w_raw))
+        if not (sum_w > 0.0):
+            return {
+                "tortuosity": float("inf"),
+                "effective_diffusivity": 0.0,
+                "open_volume_fraction": open_vf,
+                "through_volume_fraction": through_vf,
+                "dead_end_volume_fraction": dead_end_vf,
+                "total_volume_fraction": total_vf,
+                "source_mode": sm_key,
+                "solver_converged": True,
+                "iterations": 0,
+                "residual_norm": 0.0,
+                "solution_field": np.zeros(shape, dtype=np.float64) if return_field else None,
+                "backend": backend_name(),
+            }
+        w_active = w_raw * (float(open_cells) / sum_w)
+
+    diff_coeff = np.where(open_mask == 1, raw_diff, 0.0)
+    d_scale = float(np.max(diff_coeff))
+    if d_scale <= 0.0:
+        d_scale = 1.0
+    diff_nd = (diff_coeff / d_scale).ravel()
 
     rows = []
     cols = []
@@ -1238,8 +1287,7 @@ def solve_electrode_tortuosity(
         cols.append(inactive_idx)
         vals.append(np.full(len(inactive_idx), src_nd, dtype=np.float64))
 
-    active_idx = indices[is_active]
-    rhs[active_idx] = src_nd
+    rhs[active_idx] = src_nd * w_active
     d_center = diff_nd[active_idx]
     diag = np.zeros_like(d_center, dtype=np.float64)
 
@@ -1247,7 +1295,6 @@ def solve_electrode_tortuosity(
     if np.any(is_sep):
         diag[is_sep] += 2.0 * d_center[is_sep] * dxinv2_nd[direction]
 
-    strides = [shape[1] * shape[2], shape[2], 1]
     for axis in range(3):
         for delta, stride in ((-1, -strides[axis]), (+1, +strides[axis])):
             nbr_idx = active_idx + stride
@@ -1292,7 +1339,7 @@ def solve_electrode_tortuosity(
             A_sp, rhs, x0, tol=tol, maxiter=maxiter
         )
 
-    mean_u = float(np.mean(solution[is_active]))
+    mean_u = float(np.sum(w_active * solution[is_active])) / float(open_cells)
     u_1d_disc = (1.0 / 3.0) + (1.0 / (6.0 * float(n_dir * n_dir)))
     d_ref = float(max(phase_diffusivities.values())) if phase_diffusivities else 1.0
     if d_ref <= 0.0:
@@ -1312,6 +1359,7 @@ def solve_electrode_tortuosity(
         "through_volume_fraction": through_vf,
         "dead_end_volume_fraction": dead_end_vf,
         "total_volume_fraction": total_vf,
+        "source_mode": sm_key,
         "solver_converged": bool(converged),
         "iterations": int(iterations),
         "residual_norm": float(residual_norm),

@@ -53,24 +53,50 @@ inline amrex::Geometry makeElectrodeGeometry(const amrex::Geometry& geom, Direct
     return amrex::Geometry(geom.Domain(), &rb, amrex::CoordSys::cartesian, is_per.data());
 }
 
+inline void configureAnisotropicLPInfo(amrex::LPInfo& lp_info, const amrex::Geometry& geom) {
+    const amrex::Real h[3] = {geom.CellSize(0), geom.CellSize(1), geom.CellSize(2)};
+    int d_max = 0;
+    if (h[1] > h[d_max]) {
+        d_max = 1;
+    }
+    if (h[2] > h[d_max]) {
+        d_max = 2;
+    }
+    const int d1 = (d_max + 1) % 3;
+    const int d2 = (d_max + 2) % 3;
+    const amrex::Real h_perp_max = std::max(h[d1], h[d2]);
+    if (h_perp_max > 0.0 && h[d_max] >= 1.8 * h_perp_max) {
+        const int sc_levs =
+            std::max(1, static_cast<int>(std::llround(std::log2(h[d_max] / h_perp_max))));
+        lp_info.setSemicoarsening(true);
+        lp_info.setSemicoarseningDirection(d_max);
+        lp_info.setMaxSemicoarseningLevel(sc_levs);
+    }
+}
+
 } // namespace detail
 
-ElectrodeTortuosity::ElectrodeTortuosity(
-    const amrex::Geometry& geom, const amrex::BoxArray& ba, const amrex::DistributionMapping& dm,
-    const amrex::iMultiFab& mf_phase_input, amrex::Real vf, int phase, Direction dir,
-    bool inlet_is_lo, const std::string& resultspath, int verbose, bool write_plotfile,
-    amrex::Real eps, int maxiter, int max_coarsening_level,
-    const std::map<int, amrex::Real>& phase_coeffs, MLMGPrecision precision)
+ElectrodeTortuosity::ElectrodeTortuosity(const amrex::Geometry& geom, const amrex::BoxArray& ba,
+                                         const amrex::DistributionMapping& dm,
+                                         const amrex::iMultiFab& mf_phase_input, amrex::Real vf,
+                                         int phase, Direction dir, bool inlet_is_lo,
+                                         const std::string& resultspath, int verbose,
+                                         bool write_plotfile, amrex::Real eps, int maxiter,
+                                         int max_coarsening_level,
+                                         const std::map<int, amrex::Real>& phase_coeffs,
+                                         MLMGPrecision precision, ElectrodeSourceMode source_mode)
     : m_geom(detail::makeElectrodeGeometry(geom, dir, false)), m_ba(ba), m_dm(dm),
       m_mf_phase(ba, dm, 1, 1), m_phase(phase), m_vf_input(vf), m_dir(dir),
       m_inlet_is_lo(inlet_is_lo), m_resultspath(resultspath), m_write_plotfile(write_plotfile),
       m_verbose(verbose), m_eps(eps), m_maxiter(maxiter),
       m_max_coarsening_level(max_coarsening_level), m_precision(precision),
-      m_mf_solution(ba, dm, 1, 1), m_mf_open_mask(ba, dm, 1, 1), m_mf_diff_coeff(ba, dm, 1, 1) {
+      m_source_mode(source_mode), m_mf_solution(ba, dm, 1, 1), m_mf_open_mask(ba, dm, 1, 1),
+      m_mf_diff_coeff(ba, dm, 1, 1), m_mf_source_weight(ba, dm, 1, 0) {
     m_mf_phase.setVal(0);
     amrex::Copy(m_mf_phase, mf_phase_input, 0, 0, 1, 0);
     m_mf_phase.FillBoundary(m_geom.periodicity());
     m_mf_solution.setVal(0.0);
+    m_mf_source_weight.setVal(0.0);
 
     amrex::ParmParse pp_mlmg("mlmg");
     pp_mlmg.query("eps", m_eps);
@@ -232,6 +258,78 @@ void ElectrodeTortuosity::buildFieldsAndMasks() {
     m_open_vf = (n_tot > 0.0) ? (static_cast<amrex::Real>(counts[1]) / n_tot) : 0.0;
     m_through_vf = (n_tot > 0.0) ? (static_cast<amrex::Real>(counts[2]) / n_tot) : 0.0;
     m_dead_end_vf = std::max<amrex::Real>(0.0, m_open_vf - m_through_vf);
+
+    // Build normalised spatial reaction source weights w_tilde (mean over Omega_open == 1)
+    m_mf_source_weight.setVal(0.0);
+    m_has_active_source = false;
+    if (m_open_cells > 0) {
+        if (m_source_mode == ElectrodeSourceMode::PoreVolume) {
+            for (amrex::MFIter mfi(m_mf_source_weight, amrex::TilingIfNotGPU()); mfi.isValid();
+                 ++mfi) {
+                const amrex::Box& bx = mfi.tilebox();
+                const auto sw = m_mf_source_weight.array(mfi);
+                const auto opm = m_mf_open_mask.const_array(mfi);
+                amrex::ParallelFor(bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                    sw(i, j, k, 0) = (opm(i, j, k, 0) == FLOOD_ACTIVE) ? 1.0 : 0.0;
+                });
+            }
+            m_has_active_source = true;
+        } else {
+            const amrex::Geometry geom_nd = detail::makeElectrodeGeometry(m_geom, m_dir, true);
+            const amrex::Box dom = geom_nd.Domain();
+            const amrex::Real h0 = geom_nd.CellSize(0);
+            const amrex::Real h1 = geom_nd.CellSize(1);
+            const amrex::Real h2 = geom_nd.CellSize(2);
+            const amrex::Real vol_cell = h0 * h1 * h2;
+            const amrex::GpuArray<amrex::Real, AMREX_SPACEDIM> face_area{
+                AMREX_D_DECL(vol_cell / h0, vol_cell / h1, vol_cell / h2)};
+            const amrex::GpuArray<int, AMREX_SPACEDIM> is_per{
+                AMREX_D_DECL(geom_nd.isPeriodic(0), geom_nd.isPeriodic(1), geom_nd.isPeriodic(2))};
+
+            amrex::ReduceOps<amrex::ReduceOpSum> w_op;
+            amrex::ReduceData<amrex::Real> w_data(w_op);
+            using TupleW = amrex::GpuTuple<amrex::Real>;
+
+            for (amrex::MFIter mfi(m_mf_source_weight, amrex::TilingIfNotGPU()); mfi.isValid();
+                 ++mfi) {
+                const amrex::Box& bx = mfi.tilebox();
+                const auto sw = m_mf_source_weight.array(mfi);
+                const auto opm = m_mf_open_mask.const_array(mfi);
+                const auto trav = mf_traversable.const_array(mfi);
+                w_op.eval(bx, w_data, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                    if (opm(i, j, k, 0) != FLOOD_ACTIVE) {
+                        sw(i, j, k, 0) = 0.0;
+                        return TupleW{0.0};
+                    }
+                    amrex::Real w_loc = 0.0;
+                    const int offsets[6][3] = {{-1, 0, 0}, {1, 0, 0},  {0, -1, 0},
+                                               {0, 1, 0},  {0, 0, -1}, {0, 0, 1}};
+                    for (int nb = 0; nb < 6; ++nb) {
+                        const int axis = nb / 2;
+                        const int ni = i + offsets[nb][0];
+                        const int nj = j + offsets[nb][1];
+                        const int nk = k + offsets[nb][2];
+                        const int coords[3] = {ni, nj, nk};
+                        const bool inside =
+                            (is_per[axis] != 0) || (coords[axis] >= dom.smallEnd(axis) &&
+                                                    coords[axis] <= dom.bigEnd(axis));
+                        if (inside && trav(ni, nj, nk, 0) == 0) {
+                            w_loc += face_area[axis];
+                        }
+                    }
+                    sw(i, j, k, 0) = w_loc;
+                    return TupleW{w_loc};
+                });
+            }
+            amrex::Real sum_raw_w = amrex::get<0>(w_data.value());
+            amrex::ParallelDescriptor::ReduceRealSum(sum_raw_w);
+            if (sum_raw_w > 0.0) {
+                const amrex::Real norm_factor = static_cast<amrex::Real>(m_open_cells) / sum_raw_w;
+                m_mf_source_weight.mult(norm_factor, 0, 1, 0);
+                m_has_active_source = true;
+            }
+        }
+    }
 }
 
 bool ElectrodeTortuosity::solveFloat64() {
@@ -245,6 +343,7 @@ bool ElectrodeTortuosity::solveFloat64() {
 
     amrex::LPInfo lp_info;
     lp_info.setMaxCoarseningLevel(m_max_coarsening_level);
+    detail::configureAnisotropicLPInfo(lp_info, geom_nd);
     amrex::MLABecLaplacian op({geom_nd}, {m_ba}, {m_dm}, lp_info);
     op.setMaxOrder(2);
 
@@ -274,10 +373,11 @@ bool ElectrodeTortuosity::solveFloat64() {
         const auto a = acoef.array(mfi);
         const auto r = rhs.array(mfi);
         const auto mask = m_mf_open_mask.const_array(mfi);
+        const auto sw = m_mf_source_weight.const_array(mfi);
         amrex::ParallelFor(bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
             const bool active = (mask(i, j, k, 0) != 0);
             a(i, j, k, 0) = active ? 0.0 : 1.0;
-            r(i, j, k, 0) = active ? src_nd : 0.0;
+            r(i, j, k, 0) = active ? (src_nd * sw(i, j, k, 0)) : 0.0;
         });
     }
     op.setACoeffs(0, acoef);
@@ -311,9 +411,8 @@ bool ElectrodeTortuosity::solveFloat64() {
     }
     op.setBCoeffs(0, amrex::GetArrOfConstPtrs(bcoefs));
 
-    const amrex::Real rhs_norm_inf = src_nd;
-    const amrex::Real rhs_norm_2 =
-        src_nd * std::sqrt(std::max<amrex::Real>(1.0, static_cast<amrex::Real>(m_open_cells)));
+    const amrex::Real rhs_norm_inf = std::max<amrex::Real>(rhs.norm0(), 1.0e-30);
+    const amrex::Real rhs_norm_2 = std::max<amrex::Real>(rhs.norm2(), 1.0e-30);
 
     amrex::MLMG mlmg(op);
     mlmg.setMaxIter(m_maxiter);
@@ -364,6 +463,7 @@ bool ElectrodeTortuosity::solveFloat32() {
 
     amrex::LPInfo lp_info;
     lp_info.setMaxCoarseningLevel(m_max_coarsening_level);
+    detail::configureAnisotropicLPInfo(lp_info, geom_nd);
     amrex::MLABecLaplacianT<amrex::fMultiFab> op_f({geom_nd}, {m_ba}, {m_dm}, lp_info);
     op_f.setMaxOrder(2);
 
@@ -394,10 +494,11 @@ bool ElectrodeTortuosity::solveFloat32() {
         const auto a = acoef_f.array(mfi);
         const auto r = rhs_f.array(mfi);
         const auto mask = m_mf_open_mask.const_array(mfi);
+        const auto sw = m_mf_source_weight.const_array(mfi);
         amrex::ParallelFor(bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
             const bool active = (mask(i, j, k, 0) != 0);
             a(i, j, k, 0) = active ? 0.0f : 1.0f;
-            r(i, j, k, 0) = active ? src_nd : 0.0f;
+            r(i, j, k, 0) = active ? static_cast<float>(src_nd * sw(i, j, k, 0)) : 0.0f;
         });
     }
     op_f.setACoeffs(0, acoef_f);
@@ -432,8 +533,10 @@ bool ElectrodeTortuosity::solveFloat32() {
     op_f.setBCoeffs(0, amrex::GetArrOfConstPtrs(bcoefs_f));
 
     const float eps_f = std::max(static_cast<float>(m_eps), 5.0e-6f);
-    const float rhs_norm_inf = src_nd;
-    const float rhs_norm_2 = src_nd * std::sqrt(std::max(1.0f, static_cast<float>(m_open_cells)));
+    const float rhs_norm_inf =
+        std::max(src_nd * static_cast<float>(m_mf_source_weight.norm0()), 1.0e-30f);
+    const float rhs_norm_2 =
+        std::max(src_nd * static_cast<float>(m_mf_source_weight.norm2()), 1.0e-30f);
 
     amrex::MLMGT<amrex::fMultiFab> mlmg_f(op_f);
     mlmg_f.setMaxIter(m_maxiter);
@@ -521,6 +624,7 @@ bool ElectrodeTortuosity::solveMixed() {
 
     amrex::LPInfo lp_mg;
     lp_mg.setMaxCoarseningLevel(m_max_coarsening_level);
+    detail::configureAnisotropicLPInfo(lp_mg, geom_nd);
     amrex::MLABecLaplacianT<amrex::fMultiFab> op_mg_f({geom_nd}, {m_ba}, {m_dm}, lp_mg);
     op_mg_f.setMaxOrder(2);
     op_mg_f.setDomainBC(lo_bc, hi_bc);
@@ -537,11 +641,12 @@ bool ElectrodeTortuosity::solveMixed() {
             const auto af = acoef_f.array(mfi);
             const auto rd = rhs_d.array(mfi);
             const auto mask = m_mf_open_mask.const_array(mfi);
+            const auto sw = m_mf_source_weight.const_array(mfi);
             amrex::ParallelFor(bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
                 const bool act = (mask(i, j, k, 0) != 0);
                 ad(i, j, k, 0) = act ? 0.0 : 1.0;
                 af(i, j, k, 0) = act ? 0.0f : 1.0f;
-                rd(i, j, k, 0) = act ? src_nd : 0.0;
+                rd(i, j, k, 0) = act ? (src_nd * sw(i, j, k, 0)) : 0.0;
             });
         }
         op_fine_d.setACoeffs(0, acoef_d);
@@ -589,9 +694,8 @@ bool ElectrodeTortuosity::solveMixed() {
     amrex::fMultiFab rhs_f(m_ba, m_dm, 1, 0);
     amrex::fMultiFab cor_f(m_ba, m_dm, 1, 1);
 
-    const amrex::Real rhs_norm_inf = src_nd;
-    const amrex::Real rhs_norm_2 =
-        src_nd * std::sqrt(std::max<amrex::Real>(1.0, static_cast<amrex::Real>(m_open_cells)));
+    const amrex::Real rhs_norm_inf = std::max<amrex::Real>(rhs_d.norm0(), 1.0e-30);
+    const amrex::Real rhs_norm_2 = std::max<amrex::Real>(rhs_d.norm2(), 1.0e-30);
     const amrex::Real tol_abs_2 = m_eps * rhs_norm_2;
     const amrex::Real tol_abs_inf = m_eps * rhs_norm_inf;
 
@@ -733,7 +837,8 @@ amrex::Real ElectrodeTortuosity::value(bool refresh) {
     }
     m_first_call = false;
 
-    if (m_open_cells <= 0 || m_open_vf <= std::numeric_limits<amrex::Real>::epsilon()) {
+    if (m_open_cells <= 0 || m_open_vf <= std::numeric_limits<amrex::Real>::epsilon() ||
+        !m_has_active_source) {
         m_mf_solution.setVal(0.0);
         m_converged = true;
         m_num_iterations = 0;
@@ -758,8 +863,10 @@ amrex::Real ElectrodeTortuosity::value(bool refresh) {
         const amrex::Box& bx = mfi.tilebox();
         const auto ua = m_mf_solution.const_array(mfi);
         const auto mask = m_mf_open_mask.const_array(mfi);
+        const auto sw = m_mf_source_weight.const_array(mfi);
         u_op.eval(bx, u_data, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
-            return Tuple1{(mask(i, j, k, 0) != 0) ? ua(i, j, k, 0) : amrex::Real(0.0)};
+            return Tuple1{(mask(i, j, k, 0) != 0) ? (sw(i, j, k, 0) * ua(i, j, k, 0))
+                                                  : amrex::Real(0.0)};
         });
     }
     amrex::Real sum_u = amrex::get<0>(u_data.value());

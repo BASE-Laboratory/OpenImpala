@@ -746,7 +746,8 @@ EndpointBoundSummary runFistaSeparable(const FistaObjFn& obj_fn,
                                        const amrex::MultiFab& mf_lo, const amrex::MultiFab& mf_hi,
                                        const amrex::MultiFab& mf_th0, int max_iters,
                                        amrex::Real rtol, int check_every, amrex::Real time_limit,
-                                       int verbose, amrex::MultiFab* mf_best_theta_out) {
+                                       int verbose, amrex::MultiFab* mf_best_theta_out,
+                                       amrex::MultiFab* mf_best_y_out = nullptr) {
     const amrex::Real t0 = amrex::second();
     const amrex::BoxArray& ba_f = sop.fineBoxArray();
     const amrex::BoxArray& ba_c = sop.coarseBoxArray();
@@ -764,8 +765,10 @@ EndpointBoundSummary runFistaSeparable(const FistaObjFn& obj_fn,
     amrex::MultiFab mf_As(ba_c, dm, 1, 0);
     amrex::MultiFab mf_y_proj(ba_c, dm, 1, 0);
     amrex::MultiFab mf_y_lb(ba_c, dm, 1, 0);
+    amrex::MultiFab mf_best_y(ba_c, dm, 1, 0);
     mf_y_proj.setVal(0.0);
     mf_y_lb.setVal(0.0);
+    mf_best_y.setVal(0.0);
     bool has_y_lb = false;
 
     CertifiedBoundsSolver::projectSeparablePolytope(sop, mf_th0, mf_lo, mf_hi, mf_th, mf_y_proj,
@@ -793,6 +796,17 @@ EndpointBoundSummary runFistaSeparable(const FistaObjFn& obj_fn,
 
     EndpointBoundSummary summary;
     int iters_done = 0;
+
+    if (max_iters <= 0) {
+        const amrex::Real lp_lb = CertifiedBoundsSolver::separableExactDualLB(
+            sop, mf_best_g, mf_best_th, mf_lo, mf_hi, mf_y_lb, false);
+        const amrex::Real g_dot_th = dotMultiFab1Comp(mf_best_g, mf_best_th);
+        best_uncorr = best_f + (lp_lb - g_dot_th);
+        best_lb = best_uncorr - best_res.cert_err;
+        best_cert_err = best_res.cert_err;
+        best_rel_res = best_res.rel_residual;
+        amrex::Copy(mf_best_y, mf_y_lb, 0, 0, 1, 0);
+    }
 
     for (int k = 0; k < max_iters; ++k) {
         iters_done = k + 1;
@@ -919,6 +933,7 @@ EndpointBoundSummary runFistaSeparable(const FistaObjFn& obj_fn,
                 best_uncorr = uncorr;
                 best_cert_err = best_res.cert_err;
                 best_rel_res = best_res.rel_residual;
+                amrex::Copy(mf_best_y, mf_y_lb, 0, 0, 1, 0);
             }
             const amrex::Real gap =
                 (best_f - best_lb) / std::max<amrex::Real>(std::abs(best_f), 1.0e-12);
@@ -943,6 +958,9 @@ EndpointBoundSummary runFistaSeparable(const FistaObjFn& obj_fn,
     if (mf_best_theta_out != nullptr) {
         amrex::Copy(*mf_best_theta_out, mf_best_th, 0, 0, 1, 0);
     }
+    if (mf_best_y_out != nullptr) {
+        amrex::Copy(*mf_best_y_out, mf_best_y, 0, 0, 1, 0);
+    }
 
     summary.extensive_primal = best_f;
     summary.extensive_certified = best_lb;
@@ -952,6 +970,34 @@ EndpointBoundSummary runFistaSeparable(const FistaObjFn& obj_fn,
     summary.fista_iters = iters_done;
     summary.elapsed_s = amrex::second() - t0;
     return summary;
+}
+
+inline void fillDanskinSensitivity(const amrex::MultiFab& mf_y, amrex::Real u_scale,
+                                   amrex::Real eps_scale, amrex::MultiFab* mf_du_out,
+                                   amrex::MultiFab* mf_deps_out) {
+    if (mf_du_out == nullptr && mf_deps_out == nullptr) {
+        return;
+    }
+    if (mf_du_out != nullptr) {
+        for (amrex::MFIter mfi(*mf_du_out, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+            const amrex::Box& bx = mfi.tilebox();
+            const auto dua = mf_du_out->array(mfi);
+            const auto ya = mf_y.const_array(mfi);
+            amrex::ParallelFor(bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                dua(i, j, k, 0) = u_scale * ya(i, j, k, 0);
+            });
+        }
+    }
+    if (mf_deps_out != nullptr) {
+        for (amrex::MFIter mfi(*mf_deps_out, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+            const amrex::Box& bx = mfi.tilebox();
+            const auto dea = mf_deps_out->array(mfi);
+            const auto ya = mf_y.const_array(mfi);
+            amrex::ParallelFor(bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                dea(i, j, k, 0) = eps_scale * std::abs(ya(i, j, k, 0));
+            });
+        }
+    }
 }
 
 } // namespace detail
@@ -1270,7 +1316,9 @@ SensitivityEval VariationalNetworkObjective::evalSensitivity(
         const auto dda = mf_dc_deriv.array(mfi);
         const auto tha = mf_theta.const_array(mfi);
         th_op.eval(bx, th_data, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
-            const amrex::Real th = std::clamp<amrex::Real>(tha(i, j, k, 0), 0.0, 1.0);
+            const amrex::Real raw_th = tha(i, j, k, 0);
+            const bool in_box = (raw_th >= 0.0 && raw_th <= 1.0);
+            const amrex::Real th = std::clamp<amrex::Real>(raw_th, 0.0, 1.0);
             amrex::Real dc_val = s0 + (s1 - s0) * th;
             amrex::Real ddc_val = s1 - s0;
             if (interp_code == static_cast<int>(SensitivityInterpolation::Harmonic)) {
@@ -1291,7 +1339,7 @@ SensitivityEval VariationalNetworkObjective::evalSensitivity(
                 }
             }
             dca(i, j, k, 0) = dc_val;
-            dda(i, j, k, 0) = ddc_val;
+            dda(i, j, k, 0) = in_box ? ddc_val : 0.0;
             return Tuple1{th};
         });
     }
@@ -1390,10 +1438,14 @@ SensitivityEval VariationalNetworkObjective::evalSensitivity(
 
     for (amrex::MFIter mfi(mf_d_tau, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
         const amrex::Box& bx = mfi.tilebox();
+        const auto tha = mf_theta.const_array(mfi);
         const auto g_deff = mf_d_deff.const_array(mfi);
         const auto g_tau = mf_d_tau.array(mfi);
         amrex::ParallelFor(bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
-            g_tau(i, j, k, 0) = tau_pref * (inv_nvox - ratio_th_deff * g_deff(i, j, k, 0));
+            const amrex::Real raw_th = tha(i, j, k, 0);
+            const bool in_box = (raw_th >= 0.0 && raw_th <= 1.0);
+            g_tau(i, j, k, 0) =
+                in_box ? (tau_pref * (inv_nvox - ratio_th_deff * g_deff(i, j, k, 0))) : 0.0;
         });
     }
 
@@ -1795,17 +1847,25 @@ amrex::Real CertifiedBoundsSolver::separableExactDualLB(
     return best_lb;
 }
 
-CertifiedBoundsResult CertifiedBoundsSolver::certify(const amrex::Geometry& geom_coarse,
-                                                     const amrex::BoxArray& ba_coarse,
-                                                     const amrex::DistributionMapping& dm_coarse,
-                                                     const amrex::MultiFab& mf_u, Direction dir,
-                                                     const CertifiedBoundsConfig& cfg,
-                                                     amrex::MultiFab* mf_theta_lower_out,
-                                                     amrex::MultiFab* mf_theta_upper_out) {
+CertifiedBoundsResult CertifiedBoundsSolver::certify(
+    const amrex::Geometry& geom_coarse, const amrex::BoxArray& ba_coarse,
+    const amrex::DistributionMapping& dm_coarse, const amrex::MultiFab& mf_u, Direction dir,
+    const CertifiedBoundsConfig& cfg, amrex::MultiFab* mf_theta_lower_out,
+    amrex::MultiFab* mf_theta_upper_out, const amrex::MultiFab* mf_eps_map,
+    amrex::MultiFab* mf_d_j_lower_d_u_out, amrex::MultiFab* mf_d_j_lower_d_eps_out,
+    amrex::MultiFab* mf_d_j_upper_d_u_out, amrex::MultiFab* mf_d_j_upper_d_eps_out) {
     AMREX_ALWAYS_ASSERT_WITH_MESSAGE(cfg.refinement >= 1, "cert.refinement must be >= 1");
-    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(cfg.eps >= 0.0, "cert.eps must be >= 0");
+    if (mf_eps_map == nullptr) {
+        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(cfg.eps >= 0.0, "cert.eps must be >= 0");
+    }
     AMREX_ALWAYS_ASSERT_WITH_MESSAGE(cfg.s1 > 0.0, "cert.s1 must be > 0");
     AMREX_ALWAYS_ASSERT_WITH_MESSAGE(cfg.sigma_ratio >= 0.0, "cert.sigma_ratio must be >= 0");
+
+    const bool want_lo_sens =
+        (mf_d_j_lower_d_u_out != nullptr) || (mf_d_j_lower_d_eps_out != nullptr);
+    const bool want_up_sens =
+        (mf_d_j_upper_d_u_out != nullptr) || (mf_d_j_upper_d_eps_out != nullptr);
+    const bool want_any_sens = want_lo_sens || want_up_sens;
 
     amrex::Geometry geom_c_eff = geom_coarse;
     if (cfg.voxel_size[0] > 0.0 && cfg.voxel_size[1] > 0.0 && cfg.voxel_size[2] > 0.0) {
@@ -1824,6 +1884,8 @@ CertifiedBoundsResult CertifiedBoundsSolver::certify(const amrex::Geometry& geom
     const amrex::BoxArray& ba_f = sop.fineBoxArray();
     const amrex::BoxArray& ba_c = sop.coarseBoxArray();
     const amrex::DistributionMapping& dm = sop.DistributionMap();
+    const amrex::Real n_coarse_real =
+        static_cast<amrex::Real>(std::max<long long>(1LL, sop.numCoarseCells()));
 
     VariationalNetworkObjective net_obj(sop.fineGeometry(), ba_f, dm, dir, cfg.use_hypre,
                                         cfg.hypre_solver, cfg.inner_tol, cfg.inner_maxiter, 0);
@@ -1832,32 +1894,69 @@ CertifiedBoundsResult CertifiedBoundsSolver::certify(const amrex::Geometry& geom
 
     amrex::MultiFab mf_lo(ba_c, dm, 1, 0);
     amrex::MultiFab mf_hi(ba_c, dm, 1, 0);
-    amrex::ReduceOps<amrex::ReduceOpSum> u_sum_op;
-    amrex::ReduceData<amrex::Real> u_sum_data(u_sum_op);
     using Tuple1 = amrex::GpuTuple<amrex::Real>;
-    for (amrex::MFIter mfi(mf_u, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
-        const amrex::Box& bx = mfi.tilebox();
-        const auto ua = mf_u.const_array(mfi);
-        const auto loa = mf_lo.array(mfi);
-        const auto hia = mf_hi.array(mfi);
-        const amrex::Real eps_val = cfg.eps;
-        u_sum_op.eval(bx, u_sum_data, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
-            const amrex::Real uv = ua(i, j, k, 0);
-            loa(i, j, k, 0) = uv - eps_val;
-            hia(i, j, k, 0) = uv + eps_val;
-            return Tuple1{uv};
-        });
+    amrex::Real u_sum = 0.0;
+    amrex::Real eps_effective = cfg.eps;
+    amrex::Real eps_max = cfg.eps;
+
+    if (mf_eps_map != nullptr) {
+        amrex::ReduceOps<amrex::ReduceOpSum, amrex::ReduceOpSum, amrex::ReduceOpMin,
+                         amrex::ReduceOpMax>
+            ue_op;
+        amrex::ReduceData<amrex::Real, amrex::Real, amrex::Real, amrex::Real> ue_data(ue_op);
+        using TupleUE = amrex::GpuTuple<amrex::Real, amrex::Real, amrex::Real, amrex::Real>;
+        for (amrex::MFIter mfi(mf_u, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+            const amrex::Box& bx = mfi.tilebox();
+            const auto ua = mf_u.const_array(mfi);
+            const auto ea = mf_eps_map->const_array(mfi);
+            const auto loa = mf_lo.array(mfi);
+            const auto hia = mf_hi.array(mfi);
+            ue_op.eval(bx, ue_data, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                const amrex::Real uv = ua(i, j, k, 0);
+                const amrex::Real ev = ea(i, j, k, 0);
+                loa(i, j, k, 0) = uv - ev;
+                hia(i, j, k, 0) = uv + ev;
+                return TupleUE{uv, ev, ev, ev};
+            });
+        }
+        auto uet = ue_data.value();
+        amrex::Real sums_ue[2] = {amrex::get<0>(uet), amrex::get<1>(uet)};
+        amrex::Real emin = amrex::get<2>(uet);
+        amrex::Real emax = amrex::get<3>(uet);
+        amrex::ParallelDescriptor::ReduceRealSum(sums_ue, 2);
+        amrex::ParallelDescriptor::ReduceRealMin(emin);
+        amrex::ParallelDescriptor::ReduceRealMax(emax);
+        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(emin >= 0.0, "cert.eps_map entries must be >= 0");
+        u_sum = sums_ue[0];
+        eps_effective = sums_ue[1] / n_coarse_real;
+        eps_max = emax;
+    } else {
+        amrex::ReduceOps<amrex::ReduceOpSum> u_sum_op;
+        amrex::ReduceData<amrex::Real> u_sum_data(u_sum_op);
+        for (amrex::MFIter mfi(mf_u, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+            const amrex::Box& bx = mfi.tilebox();
+            const auto ua = mf_u.const_array(mfi);
+            const auto loa = mf_lo.array(mfi);
+            const auto hia = mf_hi.array(mfi);
+            const amrex::Real eps_val = cfg.eps;
+            u_sum_op.eval(bx, u_sum_data, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                const amrex::Real uv = ua(i, j, k, 0);
+                loa(i, j, k, 0) = uv - eps_val;
+                hia(i, j, k, 0) = uv + eps_val;
+                return Tuple1{uv};
+            });
+        }
+        u_sum = amrex::get<0>(u_sum_data.value());
+        amrex::ParallelDescriptor::ReduceRealSum(u_sum);
     }
-    amrex::Real u_sum = amrex::get<0>(u_sum_data.value());
-    amrex::ParallelDescriptor::ReduceRealSum(u_sum);
-    const amrex::Real u_mean =
-        u_sum / static_cast<amrex::Real>(std::max<long long>(1LL, sop.numCoarseCells()));
+
+    const amrex::Real u_mean = u_sum / n_coarse_real;
     const amrex::Real th_mid_val = std::clamp<amrex::Real>(u_mean, 0.05, 0.95);
 
     amrex::MultiFab mf_th_mid(ba_f, dm, 1, 0);
     mf_th_mid.setVal(th_mid_val);
 
-    // Feasibility check on Theta_eps(u) = {0 <= theta <= 1 : ||A theta - u||_inf <= eps}
+    // Feasibility check on Theta_eps(u) = {0 <= theta <= 1 : |A theta - u| <= eps}
     amrex::MultiFab mf_th_feas(ba_f, dm, 1, 0);
     amrex::MultiFab mf_y_feas(ba_c, dm, 1, 0);
     amrex::MultiFab mf_As_feas(ba_c, dm, 1, 0);
@@ -1891,14 +1990,16 @@ CertifiedBoundsResult CertifiedBoundsSolver::certify(const amrex::Geometry& geom
     // Certified global volume fraction bounds [phi_min, phi_max]
     const amrex::Real inv_nf =
         1.0 / static_cast<amrex::Real>(std::max<long long>(1LL, sop.numFineCells()));
+    const int phi_stage_iters = want_any_sens ? 60 : 25;
     amrex::MultiFab mf_c_uni(ba_f, dm, 1, 0);
-    amrex::MultiFab mf_y_phi(ba_c, dm, 1, 0);
+    amrex::MultiFab mf_y_phi_pos(ba_c, dm, 1, 0);
+    amrex::MultiFab mf_y_phi_neg(ba_c, dm, 1, 0);
     mf_c_uni.setVal(inv_nf);
-    const amrex::Real lb_pos =
-        separableExactDualLB(sop, mf_c_uni, mf_th_mid, mf_lo, mf_hi, mf_y_phi, false, 25);
+    const amrex::Real lb_pos = separableExactDualLB(sop, mf_c_uni, mf_th_mid, mf_lo, mf_hi,
+                                                    mf_y_phi_pos, false, phi_stage_iters);
     mf_c_uni.setVal(-inv_nf);
-    const amrex::Real lb_neg =
-        separableExactDualLB(sop, mf_c_uni, mf_th_mid, mf_lo, mf_hi, mf_y_phi, false, 25);
+    const amrex::Real lb_neg = separableExactDualLB(sop, mf_c_uni, mf_th_mid, mf_lo, mf_hi,
+                                                    mf_y_phi_neg, false, phi_stage_iters);
 
     const amrex::Real s1 = cfg.s1;
     const amrex::Real s2_phys = cfg.sigma_ratio * s1;
@@ -1909,7 +2010,7 @@ CertifiedBoundsResult CertifiedBoundsSolver::certify(const amrex::Geometry& geom
     result.direction = dir;
     result.feasible = true;
     result.feasibility_violation = feas_viol;
-    result.eps = cfg.eps;
+    result.eps = eps_effective;
     result.refinement = cfg.refinement;
     result.psf_sigma_fine = cfg.psf_sigma_fine;
     result.s1 = s1;
@@ -1917,7 +2018,7 @@ CertifiedBoundsResult CertifiedBoundsSolver::certify(const amrex::Geometry& geom
     result.delta_truncation = 0.0;
     result.j_uniform = j_uniform;
 
-    auto mark_infeasible = [](CertifiedBoundsResult& r) {
+    auto mark_infeasible = [&](CertifiedBoundsResult& r) {
         const amrex::Real nan_v = std::numeric_limits<amrex::Real>::quiet_NaN();
         r.feasible = false;
         r.phi_min = nan_v;
@@ -1935,12 +2036,18 @@ CertifiedBoundsResult CertifiedBoundsSolver::certify(const amrex::Geometry& geom
         r.upper.certified = nan_v;
         r.upper.extensive_primal = nan_v;
         r.upper.extensive_certified = nan_v;
+        for (amrex::MultiFab* mf_s : {mf_d_j_lower_d_u_out, mf_d_j_lower_d_eps_out,
+                                      mf_d_j_upper_d_u_out, mf_d_j_upper_d_eps_out}) {
+            if (mf_s != nullptr) {
+                mf_s->setVal(nan_v);
+            }
+        }
     };
 
     const bool dual_infeasible = (farkas_d0 > 1.0e-10) || (lb_pos > -lb_neg + 1.0e-7) ||
                                  (lb_pos > 1.0 + 1.0e-7) || (-lb_neg < -1.0e-7);
     const bool primal_infeasible =
-        (feas_viol > std::max<amrex::Real>(1.0e-3, 0.25 * cfg.eps + 1.0e-5));
+        (feas_viol > std::max<amrex::Real>(1.0e-3, 0.25 * eps_max + 1.0e-5));
     if (dual_infeasible || primal_infeasible) {
         mark_infeasible(result);
         return result;
@@ -1951,24 +2058,64 @@ CertifiedBoundsResult CertifiedBoundsSolver::certify(const amrex::Geometry& geom
     result.phi_min = phi_min;
     result.phi_max = phi_max;
 
+    // Zero-initialise requested Danskin sensitivity outputs
+    for (amrex::MultiFab* mf_s : {mf_d_j_lower_d_u_out, mf_d_j_lower_d_eps_out,
+                                  mf_d_j_upper_d_u_out, mf_d_j_upper_d_eps_out}) {
+        if (mf_s != nullptr) {
+            mf_s->setVal(0.0);
+        }
+    }
+
     // 1. Lower bound J^-
     if (cfg.compute_lower) {
         if (s2_phys > 0.0) {
-            const amrex::Real rho_max = std::max(phi_min / s1 + (1.0 - phi_min) / s2_phys,
-                                                 phi_max / s1 + (1.0 - phi_max) / s2_phys);
+            const amrex::Real rho_at_min = phi_min / s1 + (1.0 - phi_min) / s2_phys;
+            const amrex::Real rho_at_max = phi_max / s1 + (1.0 - phi_max) / s2_phys;
+            const amrex::Real rho_max = std::max(rho_at_min, rho_at_max);
             const amrex::Real reuss_lb = j_uniform / rho_max;
+
+            amrex::MultiFab mf_y_lo_best;
+            if (want_lo_sens) {
+                mf_y_lo_best.define(ba_c, dm, 1, 0);
+                mf_y_lo_best.setVal(0.0);
+            }
 
             EndpointBoundSummary lo_sum = runFistaSeparable(
                 [&](const amrex::MultiFab& th, amrex::MultiFab& g) {
                     return net_obj.evalLower(th, s1, s2_phys, g);
                 },
                 sop, mf_lo, mf_hi, mf_th_mid, cfg.max_fista_iters, cfg.rtol, cfg.check_every,
-                cfg.time_limit, cfg.verbose, mf_theta_lower_out);
+                cfg.time_limit, cfg.verbose, mf_theta_lower_out,
+                want_lo_sens ? &mf_y_lo_best : nullptr);
 
-            lo_sum.extensive_certified = std::max(lo_sum.extensive_certified, reuss_lb);
+            const amrex::Real fista_ext_lo = lo_sum.extensive_certified;
+            lo_sum.extensive_certified = std::max(fista_ext_lo, reuss_lb);
             lo_sum.primal_value = lo_sum.extensive_primal / norm_scale;
-            lo_sum.certified =
-                std::clamp<amrex::Real>(lo_sum.extensive_certified / norm_scale, 0.0, 1.0);
+            const amrex::Real raw_j_lo = lo_sum.extensive_certified / norm_scale;
+            lo_sum.certified = std::clamp<amrex::Real>(raw_j_lo, 0.0, 1.0);
+
+            if (want_lo_sens && raw_j_lo > 0.0 && raw_j_lo < 1.0) {
+                if (fista_ext_lo >= reuss_lb) {
+                    const amrex::Real inv_ns = 1.0 / norm_scale;
+                    fillDanskinSensitivity(mf_y_lo_best, inv_ns, -inv_ns, mf_d_j_lower_d_u_out,
+                                           mf_d_j_lower_d_eps_out);
+                } else {
+                    const amrex::Real dj_dphi =
+                        -((1.0 / s1) - (1.0 / s2_phys)) / (s1 * rho_max * rho_max);
+                    if (rho_at_min >= rho_at_max) {
+                        if (lb_pos > 0.0 && lb_pos < 1.0) {
+                            fillDanskinSensitivity(mf_y_phi_pos, dj_dphi, -dj_dphi,
+                                                   mf_d_j_lower_d_u_out, mf_d_j_lower_d_eps_out);
+                        }
+                    } else {
+                        if (-lb_neg > 0.0 && -lb_neg < 1.0) {
+                            fillDanskinSensitivity(mf_y_phi_neg, -dj_dphi, dj_dphi,
+                                                   mf_d_j_lower_d_u_out, mf_d_j_lower_d_eps_out);
+                        }
+                    }
+                }
+            }
+
             result.lower = std::move(lo_sum);
             result.j_lower = result.lower.certified;
         } else {
@@ -2121,22 +2268,31 @@ CertifiedBoundsResult CertifiedBoundsSolver::certify(const amrex::Geometry& geom
 
     // 2. Upper bound J^+
     if (cfg.compute_upper) {
-        const amrex::Real a_max =
-            std::max(s2_upper + (s1 - s2_upper) * phi_min, s2_upper + (s1 - s2_upper) * phi_max);
+        const amrex::Real a_at_min = s2_upper + (s1 - s2_upper) * phi_min;
+        const amrex::Real a_at_max = s2_upper + (s1 - s2_upper) * phi_max;
+        const amrex::Real a_max = std::max(a_at_min, a_at_max);
         const amrex::Real voigt_inv_lb = 1.0 / (j_uniform * std::max<amrex::Real>(a_max, 1.0e-30));
 
         // Reset warm-start before switching from Reuss to Voigt objective
         VariationalNetworkObjective net_up(sop.fineGeometry(), ba_f, dm, dir, cfg.use_hypre,
                                            cfg.hypre_solver, cfg.inner_tol, cfg.inner_maxiter, 0);
 
+        amrex::MultiFab mf_y_up_best;
+        if (want_up_sens) {
+            mf_y_up_best.define(ba_c, dm, 1, 0);
+            mf_y_up_best.setVal(0.0);
+        }
+
         EndpointBoundSummary up_sum = runFistaSeparable(
             [&](const amrex::MultiFab& th, amrex::MultiFab& g) {
                 return net_up.evalUpper(th, s1, s2_upper, g);
             },
             sop, mf_lo, mf_hi, mf_th_mid, cfg.max_fista_iters, cfg.rtol, cfg.check_every,
-            cfg.time_limit, cfg.verbose, mf_theta_upper_out);
+            cfg.time_limit, cfg.verbose, mf_theta_upper_out,
+            want_up_sens ? &mf_y_up_best : nullptr);
 
-        const amrex::Real cert_inv = std::max(up_sum.extensive_certified, voigt_inv_lb);
+        const amrex::Real fista_ext_inv = up_sum.extensive_certified;
+        const amrex::Real cert_inv = std::max(fista_ext_inv, voigt_inv_lb);
         const amrex::Real ext_primal_J =
             (up_sum.extensive_primal > 0.0) ? (1.0 / up_sum.extensive_primal) : 0.0;
         const amrex::Real ext_cert_J =
@@ -2145,15 +2301,40 @@ CertifiedBoundsResult CertifiedBoundsSolver::certify(const amrex::Geometry& geom
         up_sum.extensive_primal = ext_primal_J;
         up_sum.extensive_certified = ext_cert_J;
         up_sum.primal_value = ext_primal_J / norm_scale;
-        up_sum.certified = std::clamp<amrex::Real>(ext_cert_J / norm_scale, 0.0, 1.0);
+        const amrex::Real raw_j_up = ext_cert_J / norm_scale;
+        up_sum.certified = std::clamp<amrex::Real>(raw_j_up, 0.0, 1.0);
         if (cfg.compute_lower && result.j_lower > up_sum.certified + 1.0e-6) {
             result.upper = std::move(up_sum);
             mark_infeasible(result);
             return result;
         }
-        if (cfg.compute_lower && result.j_lower > up_sum.certified) {
+        const bool clamped_to_lower = (cfg.compute_lower && result.j_lower > up_sum.certified);
+        if (clamped_to_lower) {
             up_sum.certified = result.j_lower;
         }
+
+        if (want_up_sens && cert_inv > 0.0 && raw_j_up > 0.0 && raw_j_up < 1.0 &&
+            !clamped_to_lower) {
+            if (fista_ext_inv >= voigt_inv_lb) {
+                const amrex::Real pos_scale = norm_scale * raw_j_up * raw_j_up;
+                fillDanskinSensitivity(mf_y_up_best, -pos_scale, pos_scale, mf_d_j_upper_d_u_out,
+                                       mf_d_j_upper_d_eps_out);
+            } else {
+                const amrex::Real dj_dphi = (s1 - s2_upper) / s1;
+                if (a_at_max >= a_at_min) {
+                    if (-lb_neg > 0.0 && -lb_neg < 1.0) {
+                        fillDanskinSensitivity(mf_y_phi_neg, -dj_dphi, dj_dphi,
+                                               mf_d_j_upper_d_u_out, mf_d_j_upper_d_eps_out);
+                    }
+                } else {
+                    if (lb_pos > 0.0 && lb_pos < 1.0) {
+                        fillDanskinSensitivity(mf_y_phi_pos, dj_dphi, -dj_dphi,
+                                               mf_d_j_upper_d_u_out, mf_d_j_upper_d_eps_out);
+                    }
+                }
+            }
+        }
+
         result.upper = std::move(up_sum);
         result.j_upper = result.upper.certified;
     }

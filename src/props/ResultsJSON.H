@@ -162,6 +162,7 @@ public:
     /// Summary payload for blocking-electrode / reaction-source tortuosity in a flow direction.
     struct ElectrodeTortuosityJSONData {
         std::string inlet = "lo";
+        std::string source_mode = "pore_volume";
         Real tortuosity = 0.0;
         Real deff_ratio = 0.0;
         Real open_volume_fraction = 0.0;
@@ -353,6 +354,7 @@ public:
         for (const auto& [dir, et] : m_electrode_tortuosity) {
             auto& eobj = results[dir]["electrode_tortuosity"];
             eobj["inlet"] = et.inlet;
+            eobj["source_mode"] = et.source_mode;
             eobj[m_physics.ratio_label] = std::isfinite(et.deff_ratio) ? et.deff_ratio : Real(0.0);
             if (std::isfinite(et.tortuosity)) {
                 eobj["tortuosity"] = et.tortuosity;
@@ -420,7 +422,7 @@ public:
 
 private:
 #ifndef OPENIMPALA_VERSION_STRING
-#define OPENIMPALA_VERSION_STRING "5.4.0"
+#define OPENIMPALA_VERSION_STRING "5.5.0"
 #endif
     static constexpr const char* OPENIMPALA_VERSION = OPENIMPALA_VERSION_STRING;
 
