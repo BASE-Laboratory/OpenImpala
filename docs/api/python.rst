@@ -27,13 +27,15 @@ Transport & Phase Analysis
 
 .. autofunction:: openimpala.facade.certify_bounds
 
+.. autofunction:: openimpala.facade.certify_bounds_gradient
+
 .. autofunction:: openimpala.facade.tortuosity_gradient
 
 Differentiable PyTorch Bridge (``openimpala.autograd``)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 .. automodule:: openimpala.autograd
-   :members: torch_effective_diffusivity, torch_tortuosity
+   :members: torch_effective_diffusivity, torch_bulk_tortuosity, torch_tortuosity, torch_certified_lower_bound, torch_certified_bounds
 
 
 Microstructural Characterisation

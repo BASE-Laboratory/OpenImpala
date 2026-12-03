@@ -88,6 +88,7 @@ class TortuosityResult:
     plotfile_path: Optional[str] = None
     flux_field: Optional[np.ndarray] = None
     flux_magnitude: Optional[np.ndarray] = None
+    volume_fraction: Optional[float] = None
 
     def _deff_ratio(self) -> float:
         if self.tortuosity > 0.0 and np.isfinite(self.tortuosity):
@@ -95,6 +96,23 @@ class TortuosityResult:
         if self.effective_diffusivity is not None and np.isfinite(self.effective_diffusivity):
             return float(self.effective_diffusivity)
         return 0.0
+
+    @property
+    def bulk_tortuosity(self) -> Optional[float]:
+        """Apparent tortuosity w.r.t. total geometric volume fraction ``eps_total / (D_eff / D_0)``.
+
+        Unlike :attr:`tortuosity` (which divides by ``active_volume_fraction`` on the
+        percolating cluster), ``bulk_tortuosity`` uses total conducting phase fraction
+        and therefore matches :attr:`TortuositySensitivityResult.bulk_tortuosity` on
+        segmented binary fields when ``d_low -> 0``.
+        """
+        vf_tot = self.volume_fraction
+        if vf_tot is None:
+            return None
+        deff = self._deff_ratio()
+        if deff > 0.0 and np.isfinite(deff):
+            return float(vf_tot) / deff
+        return float("inf")
 
     @property
     def macmullin_number(self) -> float:
@@ -784,6 +802,15 @@ def _resolve_pure_input(
         vz = data.voxel_size if voxel_size is None else _normalize_voxel_size(voxel_size)
         return np.asarray(data, dtype=np.int32), vz
 
+    if hasattr(data, "to_numpy") and hasattr(data, "cell_size_xyz"):
+        dx, dy, dz = data.cell_size_xyz
+        vz = (
+            (float(dz), float(dy), float(dx))
+            if voxel_size is None
+            else _normalize_voxel_size(voxel_size)
+        )
+        return np.asarray(data.to_numpy(), dtype=np.int32), vz
+
     ext_arr, ext_vz, ext_desc = _unwrap_external_volume(data, voxel_size)
     if ext_arr is not None:
         if ext_arr.ndim != 3:
@@ -954,7 +981,13 @@ def tortuosity(
     eff_phase = int(phase) if phase is not None else int(next(iter(phase_map)))
     _ensure_initialized()
 
-    if _is_pure_python():
+    solver_is_pure = isinstance(solver, str) and solver.strip().lower() in (
+        "pure",
+        "pure-python",
+        "pure_python",
+        "scipy",
+    )
+    if _is_pure_python() or solver_is_pure:
         from . import _solver
         from ._io import write_amrex_plotfile
 
@@ -1009,6 +1042,15 @@ def tortuosity(
             )
             plt_path = str(out_dir)
 
+        if phase_map:
+            vf_pure = float(
+                np.mean(
+                    np.isin(arr, [pid for pid, coeff in phase_map.items() if coeff > 0.0])
+                )
+            )
+        else:
+            vf_pure = float(np.mean(arr == eff_phase))
+
         return TortuosityResult(
             tortuosity=result["tortuosity"],
             solver_converged=result["solver_converged"],
@@ -1022,6 +1064,7 @@ def tortuosity(
             plotfile_path=plt_path,
             flux_field=result["flux_field"] if return_flux else None,
             flux_magnitude=result["flux_magnitude"] if return_flux else None,
+            volume_fraction=vf_pure,
         )
 
     # --- C++ backend path ---
@@ -1156,6 +1199,7 @@ def tortuosity(
         plotfile_path=plt_path_cpp,
         flux_field=flux_zyx_cpp,
         flux_magnitude=flux_mag_cpp,
+        volume_fraction=float(vf_val),
     )
 
 
@@ -1841,6 +1885,7 @@ def to_pybamm_parameters(
     solver: Union[str, "SolverType"] = "auto",
     tortuosity_mode: str = "flow_through",
     inlet: str = "lo",
+    electrode_source_mode: str = "pore_volume",
 ) -> dict[str, float]:
     """Compute an in-memory PyBaMM parameter dictionary directly from a 3-D microstructure.
 
@@ -1849,8 +1894,9 @@ def to_pybamm_parameters(
     ``pybamm.ParameterValues(...).update(params, check_already_exists=False)``.
 
     Set ``tortuosity_mode="electrode"`` (with ``inlet="lo"`` or ``"hi"`` denoting the
-    open separator face) to parameterise the electrolyte Bruggeman exponent from
-    blocking-electrode / symmetric-cell EIS tortuosity rather than two-ended flow-through.
+    open separator face and ``electrode_source_mode="pore_volume" | "interface_area"``)
+    to parameterise the electrolyte Bruggeman exponent from blocking-electrode /
+    symmetric-cell EIS tortuosity rather than two-ended flow-through.
     """
     elec = _normalize_electrode_role(electrode)
     d_int = _parse_direction_int(direction)
@@ -1872,6 +1918,7 @@ def to_pybamm_parameters(
             phase=electrolyte_phase,
             direction=dir_name,
             inlet=inlet,
+            source_mode=electrode_source_mode,
             solver="mlmg" if str(solver).strip().lower() in ("auto", "mlmg") else "pure",
         )
         te_e = et_e._deff_ratio()
@@ -2548,7 +2595,10 @@ class CertifiedBoundsResult:
 
     Bounds are normalised by bulk conducting-phase diffusivity ``s1`` so
     ``0 <= j_lower <= D_eff / D_0 <= j_upper <= 1`` encloses every fine-grid
-    microstructure consistent with ``||A theta - u||_inf <= eps``.
+    microstructure consistent with ``|A theta - u|_I <= eps_I`` for all coarse
+    voxels ``I``.  When ``return_sensitivities=True``, exact Danskin / envelope
+    subgradients of ``j_lower`` and ``j_upper`` with respect to ``u`` and
+    voxelwise ``eps`` are populated directly from the optimal dual multipliers.
     """
 
     j_lower: float
@@ -2572,6 +2622,11 @@ class CertifiedBoundsResult:
     upper_details: dict[str, Any]
     theta_lower: Optional[np.ndarray] = None
     theta_upper: Optional[np.ndarray] = None
+    eps_map: Optional[np.ndarray] = None
+    grad_j_lower_u: Optional[np.ndarray] = None
+    grad_j_lower_eps: Optional[np.ndarray] = None
+    grad_j_upper_u: Optional[np.ndarray] = None
+    grad_j_upper_eps: Optional[np.ndarray] = None
     feasible: bool = True
     feasibility_violation: float = 0.0
     voxel_size: tuple[float, float, float] = (1.0, 1.0, 1.0)
@@ -2585,6 +2640,23 @@ class CertifiedBoundsResult:
     def width(self) -> float:
         """Uncertainty width ``J_upper - J_lower``."""
         return float(self.j_upper - self.j_lower)
+
+    @property
+    def uncertainty_attribution(self) -> Optional[np.ndarray]:
+        """Voxelwise certificate-width sensitivity ``d(J^+ - J^-) / d(eps_I) >= 0``.
+
+        Quantifies how much tightening local observation uncertainty ``eps_I`` at
+        coarse voxel ``I`` shrinks the certified transport bracket ``J^+ - J^-``,
+        enabling physics-certified active beamline ROI / dose steering.
+        Returns ``None`` unless ``return_sensitivities=True`` was requested.
+        """
+        if self.grad_j_upper_eps is not None and self.grad_j_lower_eps is not None:
+            return self.grad_j_upper_eps - self.grad_j_lower_eps
+        if self.grad_j_upper_eps is not None:
+            return self.grad_j_upper_eps.copy()
+        if self.grad_j_lower_eps is not None:
+            return -self.grad_j_lower_eps
+        return None
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serialisable dictionary matching C++ ``ResultsJSON.H``."""
@@ -2688,8 +2760,9 @@ def _extract_greyscale_array(
     hdf5_dataset: str = "/data",
     zarr_array_path: Optional[str] = None,
     zarr_level: int = 0,
+    clip_to_unit: bool = True,
 ) -> tuple[np.ndarray, tuple[float, float, float]]:
-    """Coerce greyscale input into ``(float64_zyx_in_0_1, (dz, dy, dx))``."""
+    """Coerce greyscale input into ``(float64_zyx, (dz, dy, dx))``."""
     raw: np.ndarray
     eff_vz = voxel_size
     if isinstance(data, np.ndarray):
@@ -2763,13 +2836,70 @@ def _extract_greyscale_array(
         scaled = arr_f / 65535.0
     else:
         scaled = arr_f
-    return np.ascontiguousarray(np.clip(scaled, 0.0, 1.0), dtype=np.float64), vz_norm
+    if clip_to_unit:
+        return np.ascontiguousarray(np.clip(scaled, 0.0, 1.0), dtype=np.float64), vz_norm
+    return np.ascontiguousarray(scaled, dtype=np.float64), vz_norm
+
+
+def _normalize_eps_argument(
+    eps: Any,
+    data: Any,
+    coarse_shape: tuple[int, int, int],
+) -> tuple[float, Optional[np.ndarray]]:
+    """Normalise scalar or 3-D voxelwise ``eps`` into ``(eps_scalar, eps_zyx_or_None)``."""
+    target = eps
+    if isinstance(eps, str) and eps.strip().lower() == "auto":
+        uncs = getattr(data, "uncertainties", None)
+        if isinstance(uncs, Mapping) and uncs:
+            if "eps" in uncs:
+                target = uncs["eps"]
+            elif "uncertainty" in uncs:
+                target = uncs["uncertainty"]
+            elif len(uncs) == 1:
+                target = next(iter(uncs.values()))
+            else:
+                raise ValueError(
+                    f"eps='auto' is ambiguous for VolumeSet with uncertainties keys "
+                    f"{list(uncs.keys())!r}; pass the desired uncertainty Volume/array explicitly."
+                )
+        elif uncs is not None and not isinstance(uncs, Mapping):
+            target = uncs
+        else:
+            raise ValueError(
+                "eps='auto' requires data with a populated .uncertainties attribute."
+            )
+
+    if hasattr(target, "data"):
+        target = getattr(target, "data")
+    elif hasattr(target, "to_numpy"):
+        target = target.to_numpy()
+
+    if isinstance(target, (int, float, np.integer, np.floating)):
+        val = float(target)
+        if not (math.isfinite(val) and val >= 0.0):
+            raise ValueError(f"eps must be finite and >= 0, got {eps!r}")
+        return val, None
+
+    arr = np.asarray(target, dtype=np.float64)
+    if arr.ndim == 0:
+        val = float(arr)
+        if not (math.isfinite(val) and val >= 0.0):
+            raise ValueError(f"eps must be finite and >= 0, got {eps!r}")
+        return val, None
+    if arr.shape != coarse_shape:
+        raise ValueError(
+            f"Voxelwise eps shape {arr.shape} must match coarse volume shape {coarse_shape}"
+        )
+    if not (np.all(np.isfinite(arr)) and np.all(arr >= 0.0)):
+        raise ValueError("Voxelwise eps entries must all be finite and >= 0")
+    arr_c = np.ascontiguousarray(arr, dtype=np.float64)
+    return (float(np.mean(arr_c)) if arr_c.size > 0 else 0.0), arr_c
 
 
 def certify_bounds(
     data: Any,
     *,
-    eps: float = 0.05,
+    eps: Any = 0.05,
     direction: Union[str, "Direction"] = "z",
     voxel_size: Optional[VoxelSizeArg] = None,
     refinement: int = 1,
@@ -2790,6 +2920,8 @@ def certify_bounds(
     compute_lower: bool = True,
     compute_upper: bool = True,
     return_fields: bool = False,
+    return_sensitivities: bool = False,
+    strict_bounds: bool = False,
     max_grid_size: Union[int, str] = "auto",
     hdf5_dataset: str = "/data",
     zarr_array_path: Optional[str] = None,
@@ -2799,13 +2931,25 @@ def certify_bounds(
     """Compute rigorous convex lower and upper transport bounds ``[J^-, J^+]`` from greyscale data.
 
     Encloses the normalised effective diffusivity ``D_eff / D_0 = J / s1`` of every fine-grid
-    field ``0 <= theta <= 1`` satisfying ``||A theta - u||_inf <= eps``, where ``A`` is
-    separable 3-D reflective Gaussian blur (``psf_sigma_fine``) followed by ``refinement``-cell
-    block averaging, using adaptive-restart FISTA, exact homotopy dual certificates, and exact
-    a posteriori linear-solver residual slacks.
+    field ``0 <= theta <= 1`` satisfying ``|A theta - u|_I <= eps_I`` for all coarse voxels ``I``,
+    where ``A`` is separable 3-D reflective Gaussian blur (``psf_sigma_fine``) followed by
+    ``refinement``-cell block averaging, using adaptive-restart FISTA, exact homotopy dual
+    certificates, and exact a posteriori linear-solver residual slacks.
+
+    Parameters
+    ----------
+    eps : float, 3-D array-like, or ``"auto"``, default ``0.05``
+        Uniform scalar ``L_inf`` error budget or spatially varying 3-D voxelwise non-negative
+        error budget ``eps_I`` matching the coarse volume shape ``(nz, ny, nx)`` (e.g. conformal
+        segmentation uncertainty maps from X-FUSE or ``VolumeSet.uncertainties`` via ``"auto"``).
+    return_sensitivities : bool, default ``False``
+        If ``True``, populate ``grad_j_lower_u``, ``grad_j_lower_eps``, ``grad_j_upper_u``,
+        ``grad_j_upper_eps``, and ``.uncertainty_attribution`` using Danskin's envelope theorem
+        applied to the certified FISTA / volume-fraction dual multipliers (zero extra PDE solves).
+    strict_bounds : bool, default ``False``
+        If ``True``, raise ``ValueError`` when normalised greyscale ``u`` falls outside ``[0, 1]``
+        instead of clamping to ``[0, 1]`` (with zero chain-rule ``u``-gradient on clamped voxels).
     """
-    if eps < 0.0:
-        raise ValueError(f"eps must be >= 0, got {eps}")
     if refinement < 1:
         raise ValueError(f"refinement must be >= 1, got {refinement}")
     if s1 <= 0.0:
@@ -2818,7 +2962,7 @@ def certify_bounds(
     dir_upper = _DIR_NAMES[d_int].upper()
     numpy_axis = 2 - d_int
 
-    u_zyx, vz_zyx = _extract_greyscale_array(
+    u_raw, vz_zyx = _extract_greyscale_array(
         data,
         voxel_size=voxel_size,
         u_phase0=u_phase0,
@@ -2826,8 +2970,21 @@ def certify_bounds(
         hdf5_dataset=hdf5_dataset,
         zarr_array_path=zarr_array_path,
         zarr_level=zarr_level,
+        clip_to_unit=False,
     )
+    if not np.all(np.isfinite(u_raw)):
+        raise ValueError("certify_bounds input contains non-finite (NaN or Inf) greyscale values")
+    in_box_mask = (u_raw >= 0.0) & (u_raw <= 1.0)
+    if strict_bounds and not bool(np.all(in_box_mask)):
+        u_min, u_max = float(np.min(u_raw)), float(np.max(u_raw))
+        raise ValueError(
+            f"certify_bounds received greyscale values outside [0, 1] "
+            f"(min={u_min:.6g}, max={u_max:.6g}) with strict_bounds=True; "
+            f"map unconstrained variables through a sigmoid or clamp explicitly."
+        )
+    u_zyx = np.ascontiguousarray(np.clip(u_raw, 0.0, 1.0), dtype=np.float64)
     coarse_shape = (int(u_zyx.shape[0]), int(u_zyx.shape[1]), int(u_zyx.shape[2]))
+    eps_scalar, eps_map_zyx = _normalize_eps_argument(eps, data, coarse_shape)
     fine_shape = (
         coarse_shape[0] * int(refinement),
         coarse_shape[1] * int(refinement),
@@ -2841,7 +2998,7 @@ def certify_bounds(
         raw_out = _certify.solve_certified_bounds(
             u_zyx,
             direction=numpy_axis,
-            eps=float(eps),
+            eps=eps_map_zyx if eps_map_zyx is not None else float(eps_scalar),
             refinement=int(refinement),
             psf_sigma_fine=float(psf_sigma_fine),
             psf_truncate=float(psf_truncate),
@@ -2857,6 +3014,7 @@ def certify_bounds(
             compute_lower=bool(compute_lower),
             compute_upper=bool(compute_upper),
             return_fields=bool(return_fields),
+            return_sensitivities=bool(return_sensitivities),
             voxel_size=vz_zyx,
         )
     else:
@@ -2871,7 +3029,7 @@ def certify_bounds(
             _core.certify_greyscale_bounds(
                 u_zyx,
                 dir=dir_enum,
-                eps=float(eps),
+                eps=float(eps_scalar),
                 refinement=int(refinement),
                 psf_sigma_fine=float(psf_sigma_fine),
                 psf_truncate=float(psf_truncate),
@@ -2892,6 +3050,8 @@ def certify_bounds(
                 max_grid_size=int(mgs),
                 verbose=int(verbose),
                 voxel_size_zyx=vz_zyx,
+                eps_zyx=eps_map_zyx,
+                return_sensitivities=bool(return_sensitivities),
             )
         )
 
@@ -2901,6 +3061,25 @@ def certify_bounds(
     up_hist = list(up_d.get("history", []))
     gap_lo = float(lo_hist[-1][3]) if lo_hist else 0.0
     gap_up = float(up_hist[-1][3]) if up_hist else 0.0
+    is_feas = bool(raw_out.get("feasible", True))
+
+    grad_lo_u: Optional[np.ndarray] = None
+    grad_lo_eps: Optional[np.ndarray] = None
+    grad_up_u: Optional[np.ndarray] = None
+    grad_up_eps: Optional[np.ndarray] = None
+    if return_sensitivities:
+        if raw_out.get("d_j_lower_d_u") is not None:
+            grad_lo_u = np.array(raw_out["d_j_lower_d_u"], dtype=np.float64, copy=True)
+            if is_feas and not bool(np.all(in_box_mask)):
+                grad_lo_u[~in_box_mask] = 0.0
+        if raw_out.get("d_j_lower_d_eps") is not None:
+            grad_lo_eps = np.asarray(raw_out["d_j_lower_d_eps"], dtype=np.float64)
+        if raw_out.get("d_j_upper_d_u") is not None:
+            grad_up_u = np.array(raw_out["d_j_upper_d_u"], dtype=np.float64, copy=True)
+            if is_feas and not bool(np.all(in_box_mask)):
+                grad_up_u[~in_box_mask] = 0.0
+        if raw_out.get("d_j_upper_d_eps") is not None:
+            grad_up_eps = np.asarray(raw_out["d_j_upper_d_eps"], dtype=np.float64)
 
     return CertifiedBoundsResult(
         j_lower=float(raw_out["j_lower"]),
@@ -2912,7 +3091,7 @@ def certify_bounds(
             float(raw_out["tau_lower"]),
             float(raw_out["tau_upper"]) if raw_out["tau_upper"] is not None else None,
         ),
-        eps=float(eps),
+        eps=float(raw_out.get("eps", eps_scalar)),
         refinement=int(refinement),
         psf_sigma_fine=float(psf_sigma_fine),
         sigma_ratio=float(sigma_ratio),
@@ -2930,9 +3109,96 @@ def certify_bounds(
         upper_details=up_d,
         theta_lower=raw_out.get("theta_lower"),
         theta_upper=raw_out.get("theta_upper"),
-        feasible=bool(raw_out.get("feasible", True)),
+        eps_map=eps_map_zyx,
+        grad_j_lower_u=grad_lo_u,
+        grad_j_lower_eps=grad_lo_eps,
+        grad_j_upper_u=grad_up_u,
+        grad_j_upper_eps=grad_up_eps,
+        feasible=is_feas,
         feasibility_violation=float(raw_out.get("feasibility_violation", 0.0)),
         voxel_size=vz_zyx,
+    )
+
+
+def certify_bounds_gradient(
+    data: Any,
+    *,
+    eps: Any = 0.05,
+    direction: Union[str, "Direction"] = "z",
+    voxel_size: Optional[VoxelSizeArg] = None,
+    refinement: int = 1,
+    psf_sigma_fine: float = 0.0,
+    psf_truncate: float = 4.0,
+    s1: float = 1.0,
+    sigma_ratio: float = 1.0e-3,
+    upper_reg_ratio: float = 1.0e-4,
+    u_phase0: Optional[float] = None,
+    u_phase1: Optional[float] = None,
+    max_fista_iters: int = 200,
+    rtol: float = 1.0e-4,
+    check_every: int = 20,
+    inner_tol: float = 1.0e-11,
+    inner_maxiter: int = 200,
+    solver: str = "mlmg",
+    time_limit: float = 1.0e9,
+    compute_lower: bool = True,
+    compute_upper: bool = True,
+    return_fields: bool = False,
+    strict_bounds: bool = False,
+    max_grid_size: Union[int, str] = "auto",
+    hdf5_dataset: str = "/data",
+    zarr_array_path: Optional[str] = None,
+    zarr_level: int = 0,
+    verbose: int = 0,
+) -> CertifiedBoundsResult:
+    """Compute certified bounds ``[J^-, J^+]`` AND exact Danskin sensitivities w.r.t. ``u`` and ``eps``.
+
+    Convenience wrapper around :func:`certify_bounds` with ``return_sensitivities=True``
+    and tighter default FISTA stopping tolerance (``rtol=1e-4``, ``max_fista_iters=200``)
+    for certified inverse design (maximising ``J^-``) and active beamline uncertainty
+    attribution (``.uncertainty_attribution = d(J^+ - J^-) / d(eps_I)``).
+    """
+    return certify_bounds(
+        data,
+        eps=eps,
+        direction=direction,
+        voxel_size=voxel_size,
+        refinement=refinement,
+        psf_sigma_fine=psf_sigma_fine,
+        psf_truncate=psf_truncate,
+        s1=s1,
+        sigma_ratio=sigma_ratio,
+        upper_reg_ratio=upper_reg_ratio,
+        u_phase0=u_phase0,
+        u_phase1=u_phase1,
+        max_fista_iters=max_fista_iters,
+        rtol=rtol,
+        check_every=check_every,
+        inner_tol=inner_tol,
+        inner_maxiter=inner_maxiter,
+        solver=solver,
+        time_limit=time_limit,
+        compute_lower=compute_lower,
+        compute_upper=compute_upper,
+        return_fields=return_fields,
+        return_sensitivities=True,
+        strict_bounds=strict_bounds,
+        max_grid_size=max_grid_size,
+        hdf5_dataset=hdf5_dataset,
+        zarr_array_path=zarr_array_path,
+        zarr_level=zarr_level,
+        verbose=verbose,
+    )
+
+
+def _normalize_electrode_source_mode(source_mode: str) -> str:
+    sm = str(source_mode).strip().lower()
+    if sm in ("pore_volume", "volume", "volumetric"):
+        return "pore_volume"
+    if sm in ("interface_area", "interface", "surface_area", "surface"):
+        return "interface_area"
+    raise ValueError(
+        f"source_mode must be 'pore_volume' or 'interface_area', got {source_mode!r}"
     )
 
 
@@ -2940,7 +3206,7 @@ def certify_bounds(
 class ElectrodeTortuosityResult:
     """Result of a blocking-electrode / reaction-source tortuosity calculation.
 
-    Models symmetric-cell EIS / uniform electrochemical reaction with an open separator
+    Models symmetric-cell EIS / distributed electrochemical reaction with an open separator
     face (``inlet="lo"`` or ``"hi"``) and blocking Neumann collector & lateral faces on
     the 6-connected pore cluster reachable from the separator face alone.
     """
@@ -2956,6 +3222,7 @@ class ElectrodeTortuosityResult:
     solver_converged: bool
     iterations: int
     residual_norm: float
+    source_mode: str = "pore_volume"
     solution_field: Optional[np.ndarray] = None
     plotfile_path: Optional[str] = None
 
@@ -2986,6 +3253,7 @@ class ElectrodeTortuosityResult:
         deff_r = self._deff_ratio()
         return {
             "inlet": self.inlet,
+            "source_mode": self.source_mode,
             "Deff_ratio": float(deff_r),
             "tortuosity": float(self.tortuosity) if math.isfinite(self.tortuosity) else None,
             "effective_diffusivity": (
@@ -3007,7 +3275,7 @@ class ElectrodeTortuosityResult:
         return (
             "<table>"
             "<tr><th>Blocking-Electrode Metric</th><th>Value</th></tr>"
-            f"<tr><td>Direction / Separator</td><td>{self.direction} / {self.inlet}</td></tr>"
+            f"<tr><td>Direction / Separator / Source</td><td>{self.direction} / {self.inlet} / {self.source_mode}</td></tr>"
             f"<tr><td>Tortuosity (tau_echem)</td><td>{self.tortuosity:.6f}</td></tr>"
             f"<tr><td>Effective diffusivity</td><td>{self.effective_diffusivity:.6e}</td></tr>"
             f"<tr><td>Open / Through / Dead-end VF</td><td>{self.open_volume_fraction:.6f} / "
@@ -3023,6 +3291,7 @@ def electrode_tortuosity(
     direction: Union[str, "Direction"] = "z",
     *,
     inlet: str = "lo",
+    source_mode: str = "pore_volume",
     voxel_size: Optional[VoxelSizeArg] = None,
     phase_diffusivities: Optional[Mapping[int, float]] = None,
     solver: str = "auto",
@@ -3043,6 +3312,18 @@ def electrode_tortuosity(
     (``inlet="lo"`` or ``"hi"``) and zero-flux Neumann on the blocking current
     collector and pore-solid interfaces, over the 6-connected cluster reachable
     from the separator face alone (capturing blind / dead-end pores).
+
+    Parameters
+    ----------
+    source_mode : ``{"pore_volume", "interface_area"}``, default ``"pore_volume"``
+        Spatial reaction/capacitance source distribution across open pore voxels:
+
+        - ``"pore_volume"``: uniform reaction rate per open pore volume (homogeneous
+          electrolyte depletion / pseudohomogeneous Newman limit).
+        - ``"interface_area"``: reaction/double-layer current weighted by local
+          solid-pore interfacial face area, matching the ``omega -> 0`` transmission-line
+          symmetric-cell EIS impedance limit of Nguyen et al. (*npj Comput. Mater.*
+          6, 123, 2020) and ``TauFactor``'s ``ElectrodeSolver``.
     """
     phase_map = _normalize_phase_diffusivities(phase_diffusivities)
     if phase is None and not phase_map:
@@ -3059,6 +3340,7 @@ def electrode_tortuosity(
         inlet_canon = "hi"
     else:
         raise ValueError(f"inlet must be 'lo' or 'hi', got {inlet!r}")
+    sm_canon = _normalize_electrode_source_mode(source_mode)
 
     _normalize_mlmg_precision(mlmg_precision)
     eff_phase = int(phase) if phase is not None else int(next(iter(phase_map)))
@@ -3087,6 +3369,7 @@ def electrode_tortuosity(
             voxel_size=vz,
             phase_diffusivities=phase_map if phase_map else None,
             return_field=bool(return_field or write_plotfile),
+            source_mode=sm_canon,
         )
         if raw["open_volume_fraction"] <= 0.0:
             raise PercolationError(
@@ -3120,6 +3403,7 @@ def electrode_tortuosity(
             solver_converged=bool(raw["solver_converged"]),
             iterations=int(raw["iterations"]),
             residual_norm=float(raw["residual_norm"]),
+            source_mode=sm_canon,
             solution_field=raw["solution_field"] if return_field else None,
             plotfile_path=plt_path,
         )
@@ -3144,6 +3428,7 @@ def electrode_tortuosity(
         max_coarsening_level=int(mlmg_max_coarsening_level),
         phase_coeffs=phase_map,
         precision=prec_enum,
+        source_mode=sm_canon,
     )
     if float(et.open_volume_fraction) <= 0.0:
         raise PercolationError(
@@ -3174,6 +3459,7 @@ def electrode_tortuosity(
         solver_converged=bool(et.solver_converged),
         iterations=int(et.iterations),
         residual_norm=float(et.residual_norm),
+        source_mode=sm_canon,
         solution_field=sol_arr,
         plotfile_path=plt_cpp,
     )
@@ -3184,6 +3470,7 @@ def electrode_tortuosity_all(
     phase: Optional[int] = None,
     *,
     inlet: str = "lo",
+    source_mode: str = "pore_volume",
     voxel_size: Optional[VoxelSizeArg] = None,
     phase_diffusivities: Optional[Mapping[int, float]] = None,
     solver: str = "auto",
@@ -3203,6 +3490,7 @@ def electrode_tortuosity_all(
                 phase=phase,
                 direction=axis,
                 inlet=inlet,
+                source_mode=source_mode,
                 voxel_size=voxel_size,
                 phase_diffusivities=phase_diffusivities,
                 solver=solver,
@@ -3222,11 +3510,21 @@ def electrode_tortuosity_all(
 class TortuositySensitivityResult:
     """Result of an exact discrete self-adjoint Fréchet transport sensitivity solve.
 
-    For a continuous voxelwise indicator/density field ``theta`` in ``[0, 1]`` with
-    cellwise diffusivity ``D_p(theta_p)`` (``"linear"``, ``"harmonic"``, or ``"simp"``),
-    computes ``effective_diffusivity``, ``tortuosity = d_high * mean(theta) / D_eff``,
+    For a continuous voxelwise indicator/density field ``theta`` clipped to ``[0, 1]``
+    with cellwise diffusivity ``D_p(theta_p)`` (``"linear"``, ``"harmonic"``, or ``"simp"``),
+    computes ``effective_diffusivity``, bulk-porosity tortuosity
+    ``bulk_tortuosity = tortuosity = d_high * mean(clip(theta, 0, 1)) / D_eff``,
     and their exact discrete voxelwise gradients ``d_deff_d_theta`` and ``d_tau_d_theta``
     in a single self-adjoint PDE solve.
+
+    Note
+    ----
+    ``bulk_tortuosity`` (and its alias ``tortuosity``) normalises ``D_eff`` by the
+    differentiable total volume fraction ``mean(theta)``, matching
+    :attr:`TortuosityResult.bulk_tortuosity` as ``d_low -> 0`` on binary masks.
+    By contrast, :attr:`TortuosityResult.tortuosity` normalises by the percolating
+    volume fraction ``active_volume_fraction`` (excluding isolated pockets, which is a
+    discrete topological filter with zero gradient almost everywhere).
     """
 
     effective_diffusivity: float
@@ -3244,16 +3542,43 @@ class TortuositySensitivityResult:
     residual_norm: float
     potential_field: Optional[np.ndarray] = None
 
+    @property
+    def bulk_tortuosity(self) -> float:
+        """Bulk-porosity tortuosity ``d_high * mean(theta) / D_eff`` (matches ``TortuosityResult.bulk_tortuosity``)."""
+        return float(self.tortuosity)
+
+    @property
+    def grad_bulk_tortuosity(self) -> np.ndarray:
+        """Exact voxelwise gradient ``d(bulk_tortuosity) / d(theta)``."""
+        return self.d_tau_d_theta
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-serialisable summary dictionary."""
+        return {
+            "direction": self.direction,
+            "interpolation": self.interpolation,
+            "effective_diffusivity": float(self.effective_diffusivity),
+            "bulk_tortuosity": float(self.tortuosity),
+            "tortuosity": float(self.tortuosity),
+            "mean_theta": float(self.mean_theta),
+            "d_high": float(self.d_high),
+            "d_low": float(self.d_low),
+            "simp_power": float(self.simp_power),
+            "converged": bool(self.solver_converged),
+            "iterations": int(self.iterations),
+            "residual_norm": float(self.residual_norm),
+        }
+
     def _repr_html_(self) -> str:
         return (
             "<table>"
             "<tr><th>Sensitivity Metric</th><th>Value</th></tr>"
             f"<tr><td>Direction / Law</td><td>{self.direction} / {self.interpolation}</td></tr>"
             f"<tr><td>D_eff(theta)</td><td>{self.effective_diffusivity:.6e}</td></tr>"
-            f"<tr><td>Tortuosity(theta)</td><td>{self.tortuosity:.6f}</td></tr>"
+            f"<tr><td>Bulk tortuosity(theta)</td><td>{self.tortuosity:.6f}</td></tr>"
             f"<tr><td>Mean theta</td><td>{self.mean_theta:.6f}</td></tr>"
             f"<tr><td>||d D_eff / d theta||_2</td><td>{float(np.linalg.norm(self.d_deff_d_theta)):.6e}</td></tr>"
-            f"<tr><td>||d tau / d theta||_2</td><td>{float(np.linalg.norm(self.d_tau_d_theta)):.6e}</td></tr>"
+            f"<tr><td>||d tau_bulk / d theta||_2</td><td>{float(np.linalg.norm(self.d_tau_d_theta)):.6e}</td></tr>"
             "</table>"
         )
 
@@ -3263,7 +3588,7 @@ def tortuosity_gradient(
     *,
     direction: Union[str, "Direction"] = "z",
     d_high: float = 1.0,
-    d_low: float = 1.0e-3,
+    d_low: float = 1.0e-6,
     interpolation: str = "linear",
     simp_power: float = 3.0,
     voxel_size: Optional[VoxelSizeArg] = None,
@@ -3271,13 +3596,30 @@ def tortuosity_gradient(
     inner_tol: float = 1.0e-11,
     inner_maxiter: int = 200,
     return_potential: bool = False,
+    strict_bounds: bool = False,
     max_grid_size: Union[int, str] = "auto",
 ) -> TortuositySensitivityResult:
-    """Compute ``D_eff(theta)``, ``tau(theta)``, and exact Fréchet gradients w.r.t. ``theta``.
+    """Compute ``D_eff(theta)``, ``bulk_tortuosity(theta)``, and exact Fréchet gradients w.r.t. ``theta``.
 
-    Uses exact discrete self-adjointness of the 7-point harmonic-mean finite-volume
-    Dirichlet energy so the full 3-D gradient with respect to all ``N`` voxels requires
-    only a single forward PDE solve (zero adjoint overhead).
+    Because ``D_eff(theta)`` is the minimum of the symmetric positive-definite 7-point
+    harmonic-mean finite-volume Dirichlet energy ``J(theta) = min_v E(theta, v)``,
+    Danskin's theorem / discrete self-adjointness yields the exact gradient with respect
+    to all ``N`` voxels from the forward potential ``v*`` alone (zero extra adjoint solve).
+    Non-variational transport functionals (such as reaction-source electrode tortuosity)
+    require a separate adjoint linear solve; certified greyscale lower/upper bounds use
+    :func:`certify_bounds_gradient` via dual FISTA multipliers.
+
+    Notes on Binary Parity & Box Constraints
+    ----------------------------------------
+    - With the default ``d_low=1e-6``, ``effective_diffusivity`` and ``bulk_tortuosity``
+      match :func:`tortuosity` (and :attr:`TortuosityResult.bulk_tortuosity`) to ``~1e-5``
+      on binary masks.  Note that :attr:`TortuosityResult.tortuosity` divides by the
+      percolating ``active_volume_fraction`` rather than ``mean(theta)``.
+    - Entries outside ``[0, 1]`` are clamped to ``[0, 1]`` with exact chain-rule zero
+      derivative (both ``d_deff_d_theta`` and ``d_tau_d_theta`` equal ``0`` where
+      ``theta < 0`` or ``theta > 1``), or raise ``ValueError`` if ``strict_bounds=True``.
+      For unconstrained gradient-based optimisation (e.g. Adam), parameterise logits ``z``
+      via ``theta = torch.sigmoid(z)``.
     """
     if not (d_high > 0.0 and d_low > 0.0):
         raise ValueError(f"d_high and d_low must be > 0, got d_high={d_high}, d_low={d_low}")
@@ -3302,10 +3644,22 @@ def tortuosity_gradient(
     if isinstance(theta, np.ndarray) and np.issubdtype(theta.dtype, np.floating):
         if theta.ndim != 3:
             raise ValueError(f"tortuosity_gradient expects a 3-D array, got shape {theta.shape}")
-        th_zyx = np.ascontiguousarray(np.clip(theta, 0.0, 1.0), dtype=np.float64)
+        th_zyx = np.ascontiguousarray(theta, dtype=np.float64)
         vz_zyx = _normalize_voxel_size(voxel_size)
     else:
-        th_zyx, vz_zyx = _extract_greyscale_array(theta, voxel_size=voxel_size)
+        th_zyx, vz_zyx = _extract_greyscale_array(
+            theta, voxel_size=voxel_size, clip_to_unit=False
+        )
+
+    if not np.all(np.isfinite(th_zyx)):
+        raise ValueError("tortuosity_gradient input contains non-finite (NaN or Inf) values")
+    if strict_bounds and bool(np.any((th_zyx < 0.0) | (th_zyx > 1.0))):
+        th_min, th_max = float(np.min(th_zyx)), float(np.max(th_zyx))
+        raise ValueError(
+            f"tortuosity_gradient received values outside [0, 1] "
+            f"(min={th_min:.6g}, max={th_max:.6g}) with strict_bounds=True; "
+            f"apply sigmoid(z) or clamp explicitly before calling."
+        )
 
     solver_norm = solver.strip().lower()
     if _is_pure_python() or solver_norm in ("pure", "pure-python", "pure_python", "scipy"):

@@ -595,16 +595,25 @@ void runFlowThrough(const amrex::Geometry& geom, const amrex::BoxArray& ba,
     amrex::Real vhi = 1.0;
     bool compute_electrode = false;
     std::string electrode_inlet_str = "lo";
+    std::string electrode_source_mode_str = "pore_volume";
     {
         amrex::ParmParse pp_tort("tortuosity");
         pp_tort.query("vlo", vlo);
         pp_tort.query("vhi", vhi);
         pp_tort.query("compute_electrode", compute_electrode);
         pp_tort.query("inlet", electrode_inlet_str);
+        pp_tort.query("electrode_source_mode", electrode_source_mode_str);
     }
     std::string inlet_lower = electrode_inlet_str;
     std::transform(inlet_lower.begin(), inlet_lower.end(), inlet_lower.begin(), ::tolower);
     const bool electrode_inlet_is_lo = (inlet_lower != "hi" && inlet_lower != "high");
+    std::string sm_lower = electrode_source_mode_str;
+    std::transform(sm_lower.begin(), sm_lower.end(), sm_lower.begin(), ::tolower);
+    const OpenImpala::ElectrodeSourceMode electrode_source_mode =
+        OpenImpala::parseElectrodeSourceMode(sm_lower);
+    const std::string canonical_source_mode =
+        (electrode_source_mode == OpenImpala::ElectrodeSourceMode::InterfaceArea) ? "interface_area"
+                                                                                  : "pore_volume";
 
     bool calc_flux_stats = false;
     int flux_hist_bins = 16;
@@ -868,7 +877,8 @@ void runFlowThrough(const amrex::Geometry& geom, const amrex::BoxArray& ba,
             }
             OpenImpala::ElectrodeTortuosity et_solver(
                 geom_tort, ba, dm, mf_phase, volume_fraction, phase_id, dir, electrode_inlet_is_lo,
-                results_path.string(), verbose, write_plotfiles);
+                results_path.string(), verbose, write_plotfiles, 1.0e-9, 200, 30, {},
+                OpenImpala::MLMGPrecision::Float64, electrode_source_mode);
             const amrex::Real tau_et = et_solver.value();
             const amrex::Real open_vf = et_solver.openVolumeFraction();
             const amrex::Real deff_ratio_et =
@@ -876,6 +886,7 @@ void runFlowThrough(const amrex::Geometry& geom, const amrex::BoxArray& ba,
 
             OpenImpala::ResultsJSON::ElectrodeTortuosityJSONData et_j;
             et_j.inlet = electrode_inlet_is_lo ? "lo" : "hi";
+            et_j.source_mode = canonical_source_mode;
             et_j.tortuosity = tau_et;
             et_j.deff_ratio = deff_ratio_et;
             et_j.open_volume_fraction = open_vf;

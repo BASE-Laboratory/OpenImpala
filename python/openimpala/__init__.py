@@ -395,6 +395,7 @@ def __getattr__(name):
         "through_thickness_profile",
         "rev_study",
         "certify_bounds",
+        "certify_bounds_gradient",
         "to_pybamm_parameters",
         "export_bpx_json",
         "estimate_memory",
@@ -415,7 +416,10 @@ def __getattr__(name):
     }
     _AUTOGRAD_ATTRS = {
         "torch_effective_diffusivity",
+        "torch_bulk_tortuosity",
         "torch_tortuosity",
+        "torch_certified_lower_bound",
+        "torch_certified_bounds",
     }
     _IO_ATTRS = {
         "calculate_otsu_threshold",
@@ -503,7 +507,10 @@ __all__ = [
     "electrode_tortuosity_all",
     "tortuosity_gradient",
     "torch_effective_diffusivity",
+    "torch_bulk_tortuosity",
     "torch_tortuosity",
+    "torch_certified_lower_bound",
+    "torch_certified_bounds",
     "effective_diffusivity",
     "specific_surface_area",
     "connected_components",
@@ -511,6 +518,7 @@ __all__ = [
     "through_thickness_profile",
     "rev_study",
     "certify_bounds",
+    "certify_bounds_gradient",
     "to_pybamm_parameters",
     "export_bpx_json",
     "estimate_memory",

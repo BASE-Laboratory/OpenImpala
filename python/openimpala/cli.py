@@ -149,6 +149,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Open separator face for --electrode-tortuosity: lo or hi (default: lo)",
     )
     p_analyze.add_argument(
+        "--electrode-source-mode",
+        choices=("pore_volume", "interface_area"),
+        default="pore_volume",
+        help="Spatial reaction source distribution for --electrode-tortuosity: pore_volume or interface_area (default: pore_volume)",
+    )
+    p_analyze.add_argument(
         "--bpx-electrode",
         choices=("negative", "positive", "separator"),
         default=None,
@@ -495,12 +501,14 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
 
     if getattr(args, "electrode_tortuosity", False):
         et_solver = "pure" if str(args.solver).strip().lower() == "pure" else "auto"
+        et_sm = getattr(args, "electrode_source_mode", "pore_volume")
         try:
             et_res = oi.electrode_tortuosity(
                 img,
                 phase=args.phase,
                 direction=args.direction,
                 inlet=getattr(args, "inlet", "lo"),
+                source_mode=et_sm,
                 solver=et_solver,
                 mlmg_precision=prec,
                 verbose=args.verbose,
@@ -509,6 +517,7 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
         except oi.PercolationError as exc:
             result["electrode_tortuosity"] = {
                 "inlet": getattr(args, "inlet", "lo"),
+                "source_mode": et_sm,
                 "Deff_ratio": 0.0,
                 "tortuosity": None,
                 "open_volume_fraction": 0.0,

@@ -11,8 +11,8 @@ authors:
 repository-code: "https://github.com/BASE-Laboratory/OpenImpala"
 url: "https://base-laboratory.github.io/OpenImpala/"
 license: BSD-3-Clause
-version: 5.4.0
-date-released: "2026-12-02"
+version: 5.5.0
+date-released: "2026-12-03"
 keywords:
   - porous media
   - tortuosity

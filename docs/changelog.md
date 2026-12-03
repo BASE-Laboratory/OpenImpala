@@ -1,5 +1,20 @@
 # Changelog
 
+## v5.5.0 (2026-12-03)
+
+Danskin differentiable certified transport bounds (`certify_bounds_gradient`,
+`torch_certified_lower_bound`, `torch_certified_bounds`) with spatially varying
+3D voxelwise uncertainty maps (`eps_I`) and `.uncertainty_attribution` active ROI
+steering, interfacial symmetric-cell EIS reaction weighting (`source_mode="interface_area"`
+matching Nguyen et al. 2020 / `TauFactor` `ElectrodeSolver`), and differentiable
+`bulk_tortuosity` / box-clipping hardening.
+
+- **Danskin differentiable certified bounds & voxelwise $\varepsilon_I$ uncertainty attribution** — `CertifiedBoundsSolver::certify` (`src/props/CertifiedBounds.H`/`.cpp`), `openimpala.certify_bounds(..., eps=..., return_sensitivities=True)`, and `openimpala.certify_bounds_gradient()` accept spatially varying 3D voxelwise observation tolerances $|A\theta - u|_I \le \varepsilon_I$ (including `VolumeSet.uncertainties` via `eps="auto"`) and evaluate exact Danskin / envelope subgradients $\partial J^\mp / \partial u_I$ and $\partial J^\mp / \partial \varepsilon_I$ directly from the optimal dual FISTA / volume-fraction multipliers with zero additional PDE solves; `CertifiedBoundsResult.uncertainty_attribution = grad_j_upper_eps - grad_j_lower_eps >= 0` quantifies local certificate-width sensitivity for active beamline ROI / dose steering, and `openimpala.autograd` adds `torch_certified_lower_bound(u, eps)` and `torch_certified_bounds(u, eps)` differentiable with respect to both `u` and scalar/3D `torch.Tensor` `eps`
+- **Interfacial vs volumetric reaction source modes in `ElectrodeTortuosity` (`TauFactor` parity)** — `ElectrodeTortuosity` (`ElectrodeSourceMode::PoreVolume` / `InterfaceArea`), `electrode_tortuosity(..., source_mode="pore_volume" | "interface_area")`, `electrode_tortuosity_all()`, `to_pybamm_parameters(..., electrode_source_mode=...)`, `openimpala analyze --electrode-source-mode`, and `Diffusion` (`tortuosity.electrode_source_mode`) support both uniform pore-volume reaction (`"pore_volume"`) and solid-pore interfacial face-area weighting (`"interface_area"`, matching the $\omega \to 0$ AC transmission-line EIS impedance limit of Nguyen et al., *npj Comput. Mater.* 2020 / `TauFactor`), plus automatic AMReX directional semicoarsening on strongly anisotropic voxel grids
+- **Binary parity (`d_low=1e-6`), `bulk_tortuosity` disambiguation & exact `[0, 1]` clipping** — lowered default `d_low` from `1e-3` to `1e-6` across `tortuosity_gradient` and `openimpala.autograd` (eliminating solid-leakage bias on binary masks), added `TortuosityResult.volume_fraction` and `.bulk_tortuosity` alongside `TortuositySensitivityResult.bulk_tortuosity` and `torch_bulk_tortuosity` to distinguish differentiable $\bar{\theta}$-normalised bulk tortuosity from non-differentiable percolating $\varepsilon_{\mathrm{active}}$ tortuosity, enforced exact chain-rule zero gradients (`0.0`) on out-of-box clamped entries (`theta < 0` or `theta > 1`) plus `strict_bounds=True`, and enabled real CPU PyTorch `torch.autograd.gradcheck` in CI
+
+See the [v5.5.0 release notes](https://github.com/BASE-Laboratory/OpenImpala/releases/tag/v5.5.0).
+
 ## v5.4.0 (2026-12-02)
 
 Differentiable self-adjoint transport sensitivities (`tortuosity_gradient`) with an

@@ -30,6 +30,27 @@
 
 namespace OpenImpala {
 
+/** @brief Spatial weighting of electrochemical reaction / capacitive charging source in Omega_open.
+ */
+enum class ElectrodeSourceMode {
+    PoreVolume = 0,   ///< Uniform source per open pore voxel (volumetric depletion limit)
+    InterfaceArea = 1 ///< Weighted by reactive solid-pore face area (Nguyen et al. 2020 EIS TLM)
+};
+
+/** @brief Parse ``"pore_volume"`` or ``"interface_area"`` string into ``ElectrodeSourceMode``. */
+inline ElectrodeSourceMode parseElectrodeSourceMode(const std::string& mode_str) {
+    if (mode_str == "pore_volume" || mode_str == "volume" || mode_str == "volumetric") {
+        return ElectrodeSourceMode::PoreVolume;
+    }
+    if (mode_str == "interface_area" || mode_str == "interface" || mode_str == "surface_area" ||
+        mode_str == "surface") {
+        return ElectrodeSourceMode::InterfaceArea;
+    }
+    amrex::Abort("Invalid electrode source mode '" + mode_str +
+                 "': expected 'pore_volume' or 'interface_area'");
+    return ElectrodeSourceMode::PoreVolume;
+}
+
 /** @brief Matrix-free AMReX MLMG solver for blocking-electrode tortuosity (tau_{e-chem}). */
 class ElectrodeTortuosity {
 public:
@@ -51,6 +72,7 @@ public:
      *  @param max_coarsening_level  Maximum multigrid coarsening depth.
      *  @param phase_coeffs          Optional multi-phase diffusivity map {phase_id -> D_i}.
      *  @param precision             MLMG V-cycle precision mode (Float64, Float32, or Mixed).
+     *  @param source_mode           Spatial reaction weighting (PoreVolume or InterfaceArea).
      */
     ElectrodeTortuosity(const amrex::Geometry& geom, const amrex::BoxArray& ba,
                         const amrex::DistributionMapping& dm,
@@ -60,7 +82,8 @@ public:
                         bool write_plotfile = false, amrex::Real eps = 1.0e-9, int maxiter = 200,
                         int max_coarsening_level = 30,
                         const std::map<int, amrex::Real>& phase_coeffs = {},
-                        MLMGPrecision precision = MLMGPrecision::Float64);
+                        MLMGPrecision precision = MLMGPrecision::Float64,
+                        ElectrodeSourceMode source_mode = ElectrodeSourceMode::PoreVolume);
 
     ElectrodeTortuosity(const ElectrodeTortuosity&) = delete;
     ElectrodeTortuosity& operator=(const ElectrodeTortuosity&) = delete;
@@ -103,6 +126,11 @@ public:
     /** @brief True if the open separator boundary is on the low domain face. */
     bool inletIsLo() const {
         return m_inlet_is_lo;
+    }
+
+    /** @brief Active spatial reaction source weighting mode. */
+    ElectrodeSourceMode sourceMode() const {
+        return m_source_mode;
     }
 
     Direction direction() const {
@@ -183,6 +211,7 @@ private:
     bool m_use_gmres = true;
     int m_gmres_restart = 24;
     MLMGPrecision m_precision = MLMGPrecision::Float64;
+    ElectrodeSourceMode m_source_mode = ElectrodeSourceMode::PoreVolume;
 
     bool m_is_multi_phase = false;
     std::map<int, amrex::Real> m_phase_coeff_map;
@@ -193,6 +222,7 @@ private:
     amrex::Real m_through_vf = 0.0;
     amrex::Real m_dead_end_vf = 0.0;
     long long m_open_cells = 0;
+    bool m_has_active_source = false;
 
     bool m_first_call = true;
     bool m_converged = false;
@@ -204,6 +234,7 @@ private:
     amrex::MultiFab m_mf_solution;
     amrex::iMultiFab m_mf_open_mask;
     amrex::MultiFab m_mf_diff_coeff;
+    amrex::MultiFab m_mf_source_weight;
 };
 
 } // namespace OpenImpala

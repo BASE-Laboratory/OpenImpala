@@ -796,6 +796,7 @@ TEST_CASE("ResultsJSON emits electrode_tortuosity block with finite and blocked 
 
     ResultsJSON::ElectrodeTortuosityJSONData et_x;
     et_x.inlet = "hi";
+    et_x.source_mode = "interface_area";
     et_x.tortuosity = std::numeric_limits<double>::infinity();
     et_x.deff_ratio = 0.0;
     et_x.open_volume_fraction = 0.0;
@@ -809,6 +810,7 @@ TEST_CASE("ResultsJSON emits electrode_tortuosity block with finite and blocked 
     auto j = writer.buildJSON();
     const auto& ez = j["openimpala"]["results"]["Z"]["electrode_tortuosity"];
     CHECK(ez["inlet"].get<std::string>() == "lo");
+    CHECK(ez["source_mode"].get<std::string>() == "pore_volume");
     CHECK(ez["tortuosity"].get<double>() == Approx(1.6));
     CHECK(ez["Deff_ratio"].get<double>() == Approx(0.225));
     CHECK(ez["EffectiveDiffusivity"].get<double>() == Approx(0.225 * 2.0e-10));
@@ -820,6 +822,7 @@ TEST_CASE("ResultsJSON emits electrode_tortuosity block with finite and blocked 
 
     const auto& ex = j["openimpala"]["results"]["X"]["electrode_tortuosity"];
     CHECK(ex["inlet"].get<std::string>() == "hi");
+    CHECK(ex["source_mode"].get<std::string>() == "interface_area");
     CHECK(ex["tortuosity"].is_null());
     CHECK(ex["Deff_ratio"].get<double>() == Approx(0.0));
 }
